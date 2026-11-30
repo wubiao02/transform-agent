@@ -1,0 +1,236 @@
+name: transform-agent
+
+services:
+  postgres:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: lingua
+      POSTGRES_USER: lingua
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lingua_dev_password}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lingua -d lingua"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  milvus-etcd:
+    container_name: transform_milvus_etcd
+    image: quay.io/coreos/etcd:v3.5.5
+    restart: unless-stopped
+    command: etcd -advertise-client-urls=http://milvus-etcd:2379 -listen-client-urls=http://0.0.0.0:2379 --data-dir /etcd
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    volumes:
+      - milvus_etcd_data:/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  milvus-minio:
+    container_name: transform_milvus_minio
+    image: minio/minio:RELEASE.2023-03-20T20-16-18Z
+    restart: unless-stopped
+    command: minio server /minio_data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - milvus_minio_data:/minio_data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  milvus:
+    container_name: transform_milvus
+    image: milvusdb/milvus:v2.4.4
+    restart: unless-stopped
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_ENDPOINTS: milvus-etcd:2379
+      MINIO_ADDRESS: milvus-minio:9000
+    volumes:
+      - milvus_data:/var/lib/milvus
+    ports:
+      - "127.0.0.1:${MILVUS_PORT:-19530}:19530"
+    depends_on:
+      milvus-etcd:
+        condition: service_healthy
+      milvus-minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9091/healthz"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  rag-model:
+    container_name: transform_rag_models
+    build:
+      context: ./services/rag-model
+    restart: unless-stopped
+    init: true
+    environment:
+      HF_HOME: /models
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      BGE_M3_MODEL: BAAI/bge-m3
+      BGE_RERANKER_MODEL: BAAI/bge-reranker-v2-m3
+      RAG_MODEL_MAX_TEXTS: "32"
+      RAG_MODEL_MAX_TEXT_CHARS: "50000"
+      RAG_RERANK_BATCH_SIZE: "16"
+    volumes:
+      - rag_model_cache:/models
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 10m
+
+  transformer_load:
+    container_name: transformer_load
+    image: transformer_load:latest
+    build:
+      context: ./services/backend
+    restart: unless-stopped
+    init: true
+    environment: &backend_environment
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://lingua:lingua_dev_password@postgres:5432/lingua}
+      REDIS_URL: redis://redis:6379/0
+      STORAGE_DIR: /app/data/files
+      RAG_OSS_ENDPOINT: ${RAG_OSS_ENDPOINT:-}
+      RAG_OSS_REGION: ${RAG_OSS_REGION:-cn-beijing}
+      RAG_OSS_BUCKET: ${RAG_OSS_BUCKET:-jinwu-back}
+      RAG_OSS_PREFIX: ${RAG_OSS_PREFIX:-transform-agent/rag}
+      RAG_OSS_ACCESS_KEY_ID: ${RAG_OSS_ACCESS_KEY_ID:-}
+      RAG_OSS_ACCESS_KEY_SECRET: ${RAG_OSS_ACCESS_KEY_SECRET:-}
+      RAG_STORAGE_BACKEND: ${RAG_STORAGE_BACKEND:-local}
+      RAG_SOURCE_DIR: /app/data/rag_source
+      DEV_MODE: ${DEV_MODE:-true}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      BOOTSTRAP_EMAIL: ${BOOTSTRAP_EMAIL:-admin@example.com}
+      BOOTSTRAP_PASSWORD: ${BOOTSTRAP_PASSWORD:-}
+      MODEL_PROVIDER: ${MODEL_PROVIDER:-demo}
+      MODEL_BASE_URL: ${MODEL_BASE_URL:-https://api.openai.com/v1}
+      MODEL_API_KEY: ${MODEL_API_KEY:-}
+      MODEL_NAME: ${MODEL_NAME:-}
+      RAG_MODEL_URL: http://rag-model:8080
+      MILVUS_URI: http://milvus:19530
+      MILVUS_TOKEN: ${MILVUS_TOKEN:-}
+      MILVUS_COLLECTION: ${MILVUS_COLLECTION:-transform_knowledge_chunks}
+      RAG_ENABLED: ${RAG_ENABLED:-true}
+      RAG_DENSE_TOP_K: ${RAG_DENSE_TOP_K:-50}
+      RAG_SPARSE_TOP_K: ${RAG_SPARSE_TOP_K:-50}
+      RAG_FUSION_TOP_K: ${RAG_FUSION_TOP_K:-30}
+      RAG_RERANK_TOP_K: ${RAG_RERANK_TOP_K:-4}
+      RAG_EXPANSION_RERANK_TOP_K: ${RAG_EXPANSION_RERANK_TOP_K:-10}
+      RAG_DENSE_WEIGHT: ${RAG_DENSE_WEIGHT:-0.4}
+      RAG_SPARSE_WEIGHT: ${RAG_SPARSE_WEIGHT:-0.6}
+      RAG_MIN_RERANKER_SCORE: ${RAG_MIN_RERANKER_SCORE:-0.85}
+      MODEL_TIMEOUT: ${MODEL_TIMEOUT:-60}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
+      ALIBABA_CLOUD_ACCESS_KEY_ID: ${ALIBABA_CLOUD_ACCESS_KEY_ID:-}
+      ALIBABA_CLOUD_ACCESS_KEY_SECRET: ${ALIBABA_CLOUD_ACCESS_KEY_SECRET:-}
+      DOCMIND_ENDPOINT: ${DOCMIND_ENDPOINT:-docmind-api.cn-beijing.aliyuncs.com}
+      DOCMIND_REGION: ${DOCMIND_REGION:-cn-beijing}
+      DOCMIND_TIMEOUT: ${DOCMIND_TIMEOUT:-600}
+      DOCMIND_REQUEST_TIMEOUT: ${DOCMIND_REQUEST_TIMEOUT:-120}
+      DOCMIND_POLL_INTERVAL: ${DOCMIND_POLL_INTERVAL:-3}
+      OCR_CONFIDENCE_THRESHOLD: ${OCR_CONFIDENCE_THRESHOLD:-80}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    volumes:
+      - backend_data:/app/data
+      - ${RAG_SOURCE_HOST_DIR:-/Users/wubiao/Desktop/agent/transform_agent/transform_rag_source}:/app/data/rag_source
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  transformer_worker:
+    container_name: transformer_worker
+    image: transformer_load:latest
+    pull_policy: never
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+    init: true
+    environment:
+      <<: *backend_environment
+      # 仅本机调试：容器到阿里云的 TLS 被本机代理按域名接管，
+      # 通过宿主机 8899 的 CONNECT 代理转发阿里云 HTTPS 请求。
+      HTTPS_PROXY: ${ALIYUN_HTTPS_PROXY:-}
+    volumes:
+      - backend_data:/app/data
+      - ${RAG_SOURCE_HOST_DIR:-/Users/wubiao/Desktop/agent/transform_agent/transform_rag_source}:/app/data/rag_source
+    depends_on:
+      transformer_load:
+        condition: service_healthy
+
+  transformer_web:
+    container_name: transformer_web
+    image: transformer_web:latest
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        API_INTERNAL_URL: http://transformer_load:8000
+    restart: unless-stopped
+    init: true
+    environment:
+      NODE_ENV: production
+      API_INTERNAL_URL: http://transformer_load:8000
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    depends_on:
+      transformer_load:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+volumes:
+  postgres_data:
+  redis_data:
+  backend_data:
+  milvus_etcd_data:
+  milvus_minio_data:
+  milvus_data:
+  rag_model_cache:

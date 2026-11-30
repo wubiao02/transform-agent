@@ -1,0 +1,39 @@
+代码架构树
+
+transform_agent/
+├─ apps/web/                         # Next.js + React 前端
+│  └─ app/
+│     ├─ page.tsx                    # Web 页面入口
+│     ├─ live.tsx                    # 主应用、登录与页面状态
+│     ├─ workspace.tsx               # 翻译工作区、知识库界面
+│     ├─ results.tsx                  # 翻译结果与评估界面
+│     ├─ checks.tsx                   # 质量问题列表
+│     ├─ dialogs.tsx                  # 引用、排版等弹窗
+│     ├─ api.ts                       # 前端 API 客户端与类型
+│     └─ styles.css                   # 工作台样式
+├─ services/backend/app/             # FastAPI 业务后端
+│  ├─ main.py                         # REST API 路由
+│  ├─ worker.py                       # 后台任务领取与执行
+│  ├─ models.py / db.py               # 数据模型与数据库连接
+│  ├─ auth.py / config.py             # 鉴权与配置
+│  ├─ integrations/
+│  │  ├─ model_gateway.py             # 翻译模型调用
+│  │  ├─ milvus_rag.py                # Milvus RAG 存储访问
+│  │  ├─ rag_models.py                # 向量化/重排模型客户端
+│  │  └─ storage.py / rag_storage.py  # 文件与 RAG 资源存储
+│  └─ modules/
+│     ├─ rag_parsing.py               # PDF、DOCX、Markdown 解析
+│     ├─ rag_chunking.py              # 结构切块与父子块生成
+│     ├─ rag_indexing.py               # RAG 索引写入
+│     ├─ rag_retrieval.py              # 混合召回、精排与阈值控制
+│     ├─ rag_applicability.py          # 车型/语言等适用范围过滤
+│     ├─ rag_source_scan.py            # 知识源扫描与元数据推断
+│     ├─ quality.py / numeric_repair.py# 质量检查与数值修复
+│     └─ manual_pdf.py / alibaba_ocr.py# 手册 PDF 与 OCR 处理
+├─ services/rag-model/app/main.py     # 独立 BGE-M3 向量化与 reranker 服务
+├─ services/backend/tests/            # 后端 API、翻译、RAG、解析与索引测试
+├─ apps/web/tests/                    # Web 前端测试
+├─ data/evaluation_sets/              # 检索评测集
+├─ transform_rag_source/               # RAG 手册源文件
+├─ output/checks/                      # 诊断、验收与回归报告
+└─ docker-compose.yml                  # API、Worker、Web、数据库、Milvus 等服务编排

@@ -1,0 +1,168 @@
+import hashlib
+
+import pymupdf as pdf
+
+from app.modules.manual_pdf import page_blocks, render_translation, translated_page_image, page_image
+
+
+def test_saved_page_preview_matches_final_page_without_modifying_source(tmp_path, monkeypatch):
+    from app.modules import manual_pdf
+    monkeypatch.setattr(manual_pdf, "_ocr_lines", lambda *args: [])
+    source, final = tmp_path / "source.pdf", tmp_path / "final.pdf"
+    with pdf.open() as document:
+        document.new_page(width=420, height=595).insert_text((40, 60), "First original page")
+        page = document.new_page(width=420, height=595)
+        page.insert_text((40, 60), "驾驶员侧阅读灯", fontname="china-s", fontsize=12)
+        page.draw_line((40, 90), (380, 90))
+        pixels = pdf.Pixmap(pdf.csRGB, pdf.IRect(0, 0, 100, 80), False)
+        pixels.clear_with(190)
+        page.insert_image(pdf.Rect(40, 110, 380, 350), pixmap=pixels)
+        page.set_rotation(90)
+        document.new_page(width=420, height=595).insert_text((40, 60), "Last original page")
+        document.save(source)
+    original_bytes = source.read_bytes()
+    blocks = page_blocks(source, 1)
+    for block in blocks:
+        block["text"] = "Driver-side reading lamp"
+    record = {"page": 2, "blocks": blocks}
+    options = {"font": True, "lineHeight": True, "textBox": True}
+    image = translated_page_image(source, record, options)
+    assert image.startswith(b"\x89PNG")
+    assert render_translation(source, final, [record], options) == []
+    assert image == page_image(final, 2)
+    assert source.read_bytes() == original_bytes and record["page"] == 2
+
+
+def image_signature(page):
+    return [(tuple(info["bbox"]), info["digest"]) for info in page.get_image_info(hashes=True)]
+
+
+def test_replace_chinese_preserves_images_drawings_columns_and_rotation(tmp_path, monkeypatch):
+    from app.modules import manual_pdf
+    monkeypatch.setattr(manual_pdf, "_ocr_lines", lambda *args: [])
+    source, output = tmp_path / "original.pdf", tmp_path / "translated.pdf"
+    with pdf.open() as doc:
+        for rotation in (0, 90):
+            page = doc.new_page(width=420, height=595)
+            page.insert_text((40, 45), "初识爱车", fontname="china-s", fontsize=10, color=(0, .3, .7))
+            page.insert_text((40, 340), "驾驶员侧阅读灯", fontname="china-s", fontsize=10)
+            page.insert_text((245, 340), "车内灯开关", fontname="china-s", fontsize=10)
+            page.draw_line((40, 55), (380, 55), color=(.3, .3, .3))
+            pixels = pdf.Pixmap(pdf.csRGB, pdf.IRect(0, 0, 100, 80), False)
+            pixels.clear_with(190)
+            page.insert_image(pdf.Rect(40, 70, 380, 310), pixmap=pixels)
+            page.set_rotation(rotation)
+        doc.save(source)
+    pages = []
+    for i in range(2):
+        blocks = page_blocks(source, i)
+        for block in blocks:
+            block["text"] = {"初识爱车": "Getting to know your vehicle", "驾驶员侧阅读灯": "Driver-side reading lamp",
+                             "车内灯开关": "Interior light switch"}[block["source"]]
+        pages.append({"page": i + 1, "blocks": blocks})
+    assert render_translation(source, output, pages) == []
+    with pdf.open(source) as original, pdf.open(output) as translated:
+        assert translated.page_count == original.page_count
+        for before, after in zip(original, translated):
+            assert before.rect == after.rect and before.rotation == after.rotation
+            assert image_signature(before) == image_signature(after)
+            # Display-list sequence numbers change when text is replaced; geometry and style must not.
+            assert [{k: v for k, v in d.items() if k != "seqno"} for d in before.get_drawings()] == [
+                {k: v for k, v in d.items() if k != "seqno"} for d in after.get_drawings()]
+            assert "驾驶员" not in after.get_text()
+            assert "Driver-side reading lamp" in after.get_text()
+            assert "Interior light switch" in after.get_text()
+            before.set_rotation(0); after.set_rotation(0)
+            bounds = pdf.Rect(40, 70, 380, 310)
+            assert hashlib.sha256(before.get_pixmap(clip=bounds).samples).digest() == hashlib.sha256(after.get_pixmap(clip=bounds).samples).digest()
+            for block in after.get_text("blocks"):
+                assert block[0] >= 0 and block[1] >= 0 and block[2] <= 420 and block[3] <= 595
+
+
+def test_impossible_fit_is_reported_without_removing_source(tmp_path):
+    source, output = tmp_path / "small.pdf", tmp_path / "translated.pdf"
+    with pdf.open() as doc:
+        page = doc.new_page(width=100, height=100)
+        page.insert_text((10, 20), "Original", fontsize=10)
+        doc.save(source)
+    block = page_blocks(source, 0)[0]
+    block["text"] = "Long translation " * 2000
+    issues = render_translation(source, output, [{"page": 1, "blocks": [block]}])
+    assert len(issues) == 1 and issues[0]["machine"] == block["text"]
+    with pdf.open(output) as doc:
+        assert "Original" in doc[0].get_text()
+
+
+def test_expanded_translation_keeps_a_readable_gap_between_columns(tmp_path):
+    source, output = tmp_path / 'columns.pdf', tmp_path / 'translated-columns.pdf'
+    with pdf.open() as doc:
+        page = doc.new_page(width=420, height=595)
+        page.insert_text((40, 60), '左栏第一行', fontname='china-s', fontsize=10)
+        page.insert_text((40, 75), '左栏第二行', fontname='china-s', fontsize=10)
+        page.insert_text((240, 60), '右栏第一行', fontname='china-s', fontsize=10)
+        page.insert_text((240, 75), '右栏第二行', fontname='china-s', fontsize=10)
+        doc.save(source)
+    blocks = page_blocks(source, 0)
+    for block in blocks:
+        block['text'] = ('Long left column translation with enough words to fill the available width.'
+                         if block['bbox'][0] < 200 else 'Right column translation.')
+    assert render_translation(source, output, [{'page': 1, 'blocks': blocks}]) == []
+    with pdf.open(output) as doc:
+        lines = [line for block in doc[0].get_text('dict')['blocks'] if block['type'] == 0
+                 for line in block['lines']]
+        left = [line for line in lines if line['bbox'][0] < 200]
+        assert left and max(line['bbox'][2] for line in left) <= 234
+
+
+def test_fragmented_paragraph_is_joined_but_columns_stay_separate(tmp_path):
+    source = tmp_path / "lines.pdf"
+    with pdf.open() as doc:
+        page = doc.new_page(width=420, height=595)
+        for y, text in [(60, "可用保险丝拔出器拔出"), (75, "保险丝。"), (100, "请检查保险丝。")]:
+            page.insert_text((40, y), text, fontname="china-s", fontsize=10)
+        page.insert_text((245, 60), "右侧栏", fontname="china-s", fontsize=10)
+        # Print crop marks can share one path whose union bbox encloses the whole page.
+        shape = page.new_shape()
+        shape.draw_line((-20, 0), (-5, 0)); shape.draw_line((425, 595), (440, 595))
+        shape.finish(color=(0, 0, 0)); shape.commit()
+        doc.save(source)
+    blocks = page_blocks(source, 0)
+    assert any(b["source"] == "可用保险丝拔出器拔出\n保险丝。" for b in blocks)
+    assert any(b["source"] == "请检查保险丝。" for b in blocks)
+    assert any(b["source"] == "右侧栏" for b in blocks)
+
+
+def test_toc_rows_stay_separate_and_hanging_list_continues(tmp_path):
+    source = tmp_path / 'toc-list.pdf'
+    with pdf.open() as doc:
+        page = doc.new_page(width=420, height=595)
+        page.insert_text((40, 60), '前言........1', fontname='china-s', fontsize=10)
+        page.insert_text((40, 75), '敬告用户........2', fontname='china-s', fontsize=10)
+        page.insert_text((40, 120), '1. 请按规定进行车辆', fontname='china-s', fontsize=10)
+        page.insert_text((54, 135), '保养和维护。', fontname='china-s', fontsize=10)
+        page.insert_text((40, 160), '2. 下一条', fontname='china-s', fontsize=10)
+        doc.save(source)
+    sources = [b['source'] for b in page_blocks(source, 0)]
+    assert '前言........1' in sources
+    assert '敬告用户........2' in sources
+    assert '1. 请按规定进行车辆\n保养和维护。' in sources
+    assert '2. 下一条' in sources
+
+
+def test_toc_generated_leaders_cannot_wrap_or_change_page_numbers(tmp_path):
+    source, output = tmp_path / 'toc.pdf', tmp_path / 'translated-toc.pdf'
+    with pdf.open() as doc:
+        page = doc.new_page(width=420, height=595)
+        page.insert_text((40, 60), '维护保养........................169', fontname='china-s', fontsize=10)
+        page.insert_text((40, 75), '车辆清洁........................170', fontname='china-s', fontsize=10)
+        doc.save(source)
+    blocks = page_blocks(source, 0)
+    for block in blocks:
+        block['text'] = ('Maintenance' if '维护' in block['source'] else 'Vehicle Cleaning') + '.' * 150 + ' 999'
+    assert render_translation(source, output, [{'page': 1, 'blocks': blocks}]) == []
+    with pdf.open(output) as doc:
+        lines = [line for b in doc[0].get_text('dict')['blocks'] if b['type'] == 0 for line in b['lines']]
+        assert len(lines) == 2
+        text = doc[0].get_text()
+        assert '169' in text and '170' in text and '999' not in text
+        assert lines[0]['bbox'][3] < lines[1]['bbox'][1]

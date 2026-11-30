@@ -1,0 +1,25 @@
+node_modules
+**/node_modules
+**/.next
+.venv
+**/.venv
+.git
+.env
+.env.*
+**/.env
+**/.env.*
+**/__pycache__
+**/.pytest_cache
+**/*.pyc
+**/*.tsbuildinfo
+data
+**/data
+翻译工作台与知识库
+**/*.zip
+
+# 构建镜像不需要的大文件
+*.pdf
+output
+tmp
+transform_rag_source
+*.log

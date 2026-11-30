@@ -1,0 +1,20 @@
+项目架构树
+
+翻译 Agent 项目架构
+├─ Web 前端
+│  └─ Next.js 16 + React 19 → 翻译工作台、知识库、任务结果与评估界面
+├─ 业务后端
+│  └─ FastAPI
+│     ├─ REST API → 登录、翻译、文档、术语、知识库与检索接口
+│     └─ Python Worker（独立容器）→ 执行翻译、解析、索引等后台任务
+├─ 模型层
+│  ├─ 翻译模型网关 → Ollama 或兼容 Responses/Chat Completions 的提供方
+│  └─ 本地 RAG 模型服务 → BGE-M3 向量化 + bge-reranker-v2-m3 精排
+├─ 数据层
+│  ├─ PostgreSQL → 用户、项目、任务、术语、译文记忆及文档元数据
+│  ├─ Milvus → RAG 向量与检索块；依赖 etcd、MinIO
+│  ├─ Redis → Compose 中配置了服务；当前任务领取由后端数据库逻辑处理
+│  └─ S3 兼容存储适配 → 文件存储接口
+└─ 技术框架边界
+   ├─ 当前编排 → 自有 FastAPI API + Python Worker 流程
+   └─ LangChain / LangGraph → 当前依赖与代码中未发现

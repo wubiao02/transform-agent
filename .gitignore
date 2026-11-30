@@ -1,0 +1,18 @@
+.venv/
+node_modules/
+.next/
+.env
+.env.*
+!.env.example
+data/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.tsbuildinfo
+.DS_Store
+
+# 本地任务产物与原始大文件，不入库
+output/
+tmp/
+B30X-E05使用说明书燃油版20260203.pdf
+B30X-E05英文使用说明书燃油版20260203.pdf
