@@ -752,3 +752,11 @@
 - 对比上一版本补齐的短板：v97 前任务列表在任务量大、页面多时不可用，接口响应时间随结果体积线性增长。
 - 验证结果：优化后任务列表响应从 9.4–18.6 秒降到缓存命中 0.2 秒；首屏冷加载仍约 5–10 秒。API 健康检查 0.37 秒，Web 200；数据库仍有 7 份知识文档、12 个索引批次，数据未丢失。API/Worker 已重启，Web 用旧镜像恢复。
 - 仍未覆盖：任务列表首次加载仍慢，根因是 `result` JSON 随页面增长；需把列表摘要落库或分页。Web 新轮询间隔未部署（镜像构建卡住，已终止）。API 缓存 20 秒，任务进度最多延迟约 20 秒。
+
+
+## 2026-11-30 10:57:46（北京时间）+v99
+
+- 操作概述：项目首次纳入 Git 版本管理并推送到 `https://github.com/wubiao02/transform-agent.git`。`git init -b main` 后补全 `.gitignore`（新增 `output/`、`tmp/` 与根目录两份说明书 PDF），首个提交 147 个文件、39240 行，未包含 `.env`、`output/`、PDF、`node_modules/`、`.venv/`、`.next/`。本机到 github.com 的 443 直连不可用，实际用 SSH 推送；仓库级配置 `url."git@github.com:".insteadOf "https://github.com/"`，origin 仍保留 HTTPS 地址，`git push/pull` 自动走 SSH。
+- 对比上一版本补齐的短板：此前项目没有 Git 元数据（v94 记录“Git 元数据仍不可用”），无法追溯提交历史，也没有远程备份与协作入口。
+- 验证结果：`git ls-remote origin` 返回 `refs/heads/main` 与本地 `HEAD` 同为 `e898f9c`；`git status` 干净；暂存清单经检索不含 `.env`、PDF、`output/`、`node_modules`。
+- 仍未覆盖：两份 41MB 原始说明书 PDF 与约 1.6GB `output/` 任务产物不入库，需要时用 Git LFS 或外链；未配置 CI、分支保护与仓库描述。

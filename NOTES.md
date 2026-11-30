@@ -85,3 +85,7 @@
 - 2026-11-27 参考译文上传已接入文件名自动识别（`POST /api/manuals/reference-metadata`），前端自动预填并可改；API/Web 已重建，Worker 未重启。`.dockerignore` 已排除大 PDF 等，Web 构建上下文从约 86MB 降至约 0.4MB。
 - 2026-11-28 知识库新增浏览器上传自动入库：`POST /api/knowledge/batch-upload` 写入 `rag_source/_inbox/<批次>` 并创建 queued 的 rag_index_batch，Worker 自动解析/切块/索引；`knowledge_documents.document_date` 已加列；版本保留文件名原词（如“燃油版”），缺失填“未标注”；扫描跳过 `_inbox`。端到端测试通过并已清理测试数据。
 - 2026-11-28 参考译文上传改为全自动：拖入即 POST `/api/manuals/references`，后端按文件名补全缺失元数据（版本缺失为“未标注”），原说明书可选；未关联时仅不能按页对齐评估。
+## 2026-11-30 Git 远程与推送方式
+- 本机直连 `github.com:443` 超时（proxy 环境变量为空，Vortex 7897 未在监听列表内），HTTPS 拉取不可用；`ssh -T git@github.com` 认证为 `wubiao02`，可用。
+- 仓库 origin 存的是 HTTPS 地址 `https://github.com/wubiao02/transform-agent.git`，仓库级 `url."git@github.com:".insteadOf https://github.com/` 让 push/pull 实际走 SSH，不要删这条配置，否则推送会超时。
+- `.gitignore` 已排除 `output/`、`tmp/`、两份 41MB 说明书 PDF、`.env`；`翻译工作台与知识库/`（参考项目 + zip）入库。
