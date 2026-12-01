@@ -760,3 +760,39 @@
 - 对比上一版本补齐的短板：此前项目没有 Git 元数据（v94 记录“Git 元数据仍不可用”），无法追溯提交历史，也没有远程备份与协作入口。
 - 验证结果：`git ls-remote origin` 返回 `refs/heads/main` 与本地 `HEAD` 同为 `e898f9c`；`git status` 干净；暂存清单经检索不含 `.env`、PDF、`output/`、`node_modules`。
 - 仍未覆盖：两份 41MB 原始说明书 PDF 与约 1.6GB `output/` 任务产物不入库，需要时用 Git LFS 或外链；未配置 CI、分支保护与仓库描述。
+
+
+## 2026-11-30 12:01:00（北京时间）+v100
+
+- 操作概述：完成本机（yuanjinxi）首次容器化部署并修正镜像可获取性。`docker-compose.yml`：`rag-model` 新增可选 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`（取 `RAG_MODEL_HTTP_PROXY`，默认空即直连）；`milvus-minio` 改用 `minio/minio:latest` 并把健康检查从 `curl` 改为 `bash` 的 `/dev/tcp` 探测（该镜像不含 curl/wget）。`.env.example` 补充代理变量说明。本机新增 `.env`（不入库），管理员密码随机 16 位，`RAG_SOURCE_HOST_DIR` 指向仓库内 `transform_rag_source`。
+- 对比上一版本补齐的短板：MinIO 官方镜像仓库已从 Docker Hub 下架，原 `RELEASE.2023-03-20T20-16-18Z` 无法拉取，导致 Milvus 无法启动；宿主机无法直连 HuggingFace 时 rag-model 无法下载模型；原 MinIO 健康检查依赖镜像内不存在的 `curl`，会让 Milvus 一直卡在 `service_healthy`。
+- 验证结果：`docker compose ps` 9 个容器运行，postgres/redis/Milvus/etcd/MinIO/rag-model/API/Web 均 healthy，worker 无健康检查显示 Up；`/api/health` 返回 `status=ok`；登录成功，`/api/knowledge/search` 返回 `[]`（200），`http://127.0.0.1:3000` 返回 200 且 `/api/*` 重写正常；rag-model `/health` 返回 `BAAI/bge-m3` 与 `BAAI/bge-reranker-v2-m3`。构建侧：Docker Hub 经宿主机 7897 代理拉取；阿里云 pypi 源出现 TLS 中断，改用清华源完成 `transformer_load` 构建（295 秒）。
+- 仍未覆盖：未运行后端 pytest 与前端测试；模型仍为 `demo`，未做真实 PDF 翻译；知识库无资料，未做真实索引与检索质量验证；Milvus 为 amd64 经 Rosetta 模拟，未测性能；MinIO 2025.09 与 Milvus 2.4.4 仅验证启动与健康，未做长期与并发验证。
+
+## 2026-11-30 16:45:23（北京时间）+v101
+
+- 操作概述：问题记录模块新增用户任务 `7136ad81-fd20-4826-81e2-1f1b1991a199` 的两项待办：翻译前 50 页后结果预览慢、先显示渲染前内容，以及英译中正文字号偏小、行距紧、段落间留白过大。修改 `待优化事项.md`；在 `transform_checklist.md` 追加截图确认的第 32 项；新增 `output/checks/7136ad81-fd20-4826-81e2-1f1b1991a199.md` 并原样归档截图。新增内容均为问题记录及尚未实施的排查/优化计划，无功能代码、配置或历史任务输出变更，无删除内容。
+- 对比上一版本补齐的短板：补充真实手工测试中的结果预览体验和中文正文排版反馈，将用户性能反馈与截图可确认的版面证据区分，避免把预览慢直接等同于已有任务列表性能问题。
+- 验证结果：已阅读历史问题清单并核对原始截图，确认该截图的字号、紧密行距和段间留白现象；截图原样复制并记录 SHA-256。`git diff --check` 通过；文档核对脚本通过（清单 1–32 连续编号及新增项格式、两项待办、任务关联、截图逐字节一致及哈希、v100→v101 序号）；未运行功能测试、未部署服务。
+- 仍未覆盖：性能反馈未独立复现或计时；“渲染前内容”的具体表现待确认；源 PDF、下载译文及其余翻译页未核验；未确认根因、未实施修复，记录问题不代表自动规避已实现。
+
+## 2026-12-01 10:06:55（北京时间）+v102
+
+- 操作概述：速度基线调研完成目标 50 页任务的历史数据库、日志、原文件哈希、译文体积和运行源码一致性核对。新增 `output/checks/7136ad81-fd20-4826-81e2-1f1b1991a199-speed-baseline-20261201.md` 及证据目录，修改 `待优化事项.md`、`NOTES.md`，记录观测完整范围和建议顺序。用户明确暂不重跑；无业务代码、配置、历史任务或输出文件变更，无删除内容。
+- 对比上一版本补齐的短板：v101 只有用户预览反馈和版面截图；本轮确认实际云端逐段模型路径、895 个单元、911 次单段检索入口、OCR 未配置提示以及译文体积约原文 36.5 倍，避免套用 Ollama 批量或正常 OCR 每页耗时估计。区分请求入口、模型物理调用和推断日志窗口，未将关联窗口当成完整任务耗时。
+- 验证结果：目标任务及原文件存在，50/50 页成功结果已只读快照；六个相关运行/工作区源码 SHA-256 一致；911 条目标审计按 task_id 核对；文件大小及原文件 SHA-256 实际读取；统计显示 33 个保存页有 OCR 未配置提示、15 个单元有 28 条数字候选修正尝试。未运行模型、OCR 或功能回归，未构建或部署服务。
+- 仍未覆盖：完整总耗时、分阶段计时、缓存命中和精确网络重试不可从历史数据补齐；日志窗口中的 929 条 HTTP 200 是关联观测，不是精确初译调用数。没有查明 PDF 体积膨胀根因、确认耗时占比或完成翻译质量对照；观测代码和真实测量仍未实施，报告提供的是待实施方案。
+
+## 2026-12-01 10:52:36（北京时间）+v103
+
+- 操作概述：参考译文入口收敛第一步——知识库不再独立上传，改为只读汇总工作台的人工参考。前端 `apps/web/app/workspace.tsx`：删除“上传参考译文（自动识别并入库）”卡片、拖拽上传、`receiveFiles`、`pending` 与专用 input ref；列表改名“人工参考译文库”，新增“来源”列（工作台上传/知识库直传），产品、版本为空时显示“—”，文档信息提示移到列表内。`apps/web/app/api.ts` 的 `Asset` 增加可选 `kind`。后端 `services/backend/app/manuals.py`：`asset_dict` 返回 `kind`，`GET /api/manuals/references` 由只查 `reference` 改为 `reference`+`comparison`；`POST /api/manuals/references` 按要求保留。测试：新增 `apps/web/tests/knowledge-library.test.mjs`，删除 `knowledge-metadata.test.mjs`；`services/backend/tests/test_api.py` 增加 `kind` 与参考库列表断言；`待优化事项.md` 对应条目补充进展说明。
+- 对比上一版本补齐的短板：v95 起知识库直传的 `reference` 不绑定原文，评估校验要求 `original_id` 与语言匹配，实际无法用于对比；工作台上传的 `comparison` 又不进入参考库列表。两个入口长期各存一套、互不可用；本轮去掉重复入口并让参考库复用工作台上传记录。
+- 验证结果：`npm run typecheck` 通过；`npm test --workspace apps/web` 15 项通过（含新增 2 项：无上传入口、列表同时展示 comparison 与 reference）；容器内 `python -m pytest tests/test_api.py` 59 项全部通过；`npm run build --workspace apps/web` 生产构建通过。未在真实浏览器或已部署容器中验证界面。
+- 仍未覆盖：人工对比弹窗仍要求每次上传，尚未支持选择已有参考；同一任务多次上传产生的多条 `comparison` 未去重；历史 `reference` 仍无删除接口；`apps/web/app/prototype.tsx` 设计预览页仍保留同款上传卡片；运行中的 `transformer_web`/`transformer_load` 未重建，线上界面尚未生效。
+
+## 2026-12-01 11:19:18（北京时间）+v104
+
+- 操作概述：按讨论下线人工参考译文库。前端 `apps/web/app/workspace.tsx` 删除知识库页“人工参考译文库”整块（搜索/语言状态筛选、来源列、查看文档与文档信息、底部“知识库更新不会自动重算历史评分”说明卡）、页头参考译文计数，以及与列表相关的数据加载（`GET /manuals/references`、`GET /manuals/uploads`）和状态/类型（`items`、`KbItem`、`kbItem`、`query/statusFilter/languageFilter/originals/filteredItems/message`）；知识库页只保留“知识文档入库”和“批量资料索引准备”，页头改为 RAG 说明。工作台弹窗文案由“上传文件默认不会加入共享知识库”改为“参考译文仅用于本次任务对比，不进入 RAG 知识库”。测试：删除 `apps/web/tests/knowledge-library.test.mjs`，新增 `apps/web/tests/knowledge-page.test.mjs` 断言知识库页只加载 RAG 批次、不请求参考/原文列表；更新 `待优化事项.md` 对应条目进展。
+- 对比上一版本补齐的短板：v103 仍保留只读参考库，但库既不能被评估选中、也没有进入 RAG，浏览与下载入口没有实际用途，反而让用户误以为它会参与翻译；本轮移除该入口，避免同一份参考在两处出现、状态与用途不一致。
+- 验证结果：`npm run typecheck` 通过；`npm test --workspace apps/web` 14 项通过（含新增知识库页用例）；`npm run build --workspace apps/web` 生产构建通过；后端代码本轮未改，v103 的 API 测试结论仍适用。未在浏览器或已部署容器验证界面。
+- 仍未覆盖：历史 `reference`/`comparison` 数据与文件仍留在库中且无界面入口、无删除接口，会持续占磁盘；同一任务多次上传仍产生多条记录；`apps/web/app/prototype.tsx` 设计预览页仍保留参考库卡片；运行中的 `transformer_web` 容器未重建，线上尚未生效。
