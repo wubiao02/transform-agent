@@ -12,6 +12,7 @@ export function TranslationResult({ task: initialTask, initialPage, onBack, onCo
   const [task, setTask] = useState(initialTask)
   const [error, setError] = useState('')
   const [showChecks, setShowChecks] = useState(false)
+  const [showRuleChecks, setShowRuleChecks] = useState(false)
   const [synced, setSynced] = useState(true)
   const [zoom, setZoom] = useState(90)
   const [pages, setPages] = useState({ source: initialPage, translation: initialPage })
@@ -69,6 +70,9 @@ export function TranslationResult({ task: initialTask, initialPage, onBack, onCo
     {task.demo && <div className="layout-alert"><Icon name="alert" size={17} /><span>当前使用演示模型，未配置的文本会原样标注；此文件不能作为正式译文交付。</span></div>}
     {task.layout_issue_count > 0 && <div className="layout-alert"><div><Icon name="alert" size={17} /><span><strong>版式检查：{task.layout_issue_count} 项记录</strong>等价数量表达及修正后通过验证的段落不列出。这里只保留需人工判断的数字、译文及文本框问题；展开可查看原因和修正次数。</span></div><div className="layout-alert-actions"><button aria-expanded={showChecks} onClick={() => setShowChecks(!showChecks)}>{showChecks ? '收起检查记录' : '查看检查记录'}</button><button className="layout-adjust-button" disabled={!complete} onClick={() => onLayout(task)}>版式调整</button></div></div>}
     {showChecks && <CheckIssues issues={task.layout_issues || []} onLocate={page => changePage('source', page)} />}
+    {(task.quality_issues?.length ?? 0) > 0 && <div className="layout-alert"><div><Icon name="alert" size={17} /><span><strong>规则检查：{task.quality_issues?.length} 项</strong>按词/单元/页面维度识别，只发现问题、不改译文，处理后需人工复核。</span></div><div className="layout-alert-actions"><button aria-expanded={showRuleChecks} onClick={() => setShowRuleChecks(!showRuleChecks)}>{showRuleChecks ? '收起规则记录' : '查看规则记录'}</button></div></div>}
+    {showRuleChecks && <CheckIssues issues={task.quality_issues || []} onLocate={page => changePage('source', page)} />}
+    {task.semantic_sampling && <div className="layout-alert"><Icon name="file" size={17} /><span>语义抽检：{task.semantic_sampling.status === 'succeeded' ? `已完成${Number(task.semantic_sampling.result?.added || 0) ? `，追加 ${task.semantic_sampling.result.added} 条` : ''}（结果在规则检查中，为抽样、非全量）` : task.semantic_sampling.status === 'failed' ? '失败，不影响成品与下载' : '进行中，不影响成品与下载'}</span></div>}
     <section className="reader-grid">
       {(['source', 'translation'] as const).map(pane => {
         const page = pages[pane]

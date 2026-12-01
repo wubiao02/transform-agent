@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     rag_fusion_top_k: int = 30
     rag_rerank_top_k: int = 4
     rag_expansion_rerank_top_k: int = 10
+    # Cross-encoder inputs are capped to its effective 512-token window; the
+    # 12-unit batch query otherwise spends the whole window on the query alone.
+    rag_rerank_query_chars: int = 300
+    rag_rerank_doc_chars: int = 500
     rag_dense_weight: float = 0.4
     rag_sparse_weight: float = 0.6
     rag_min_reranker_score: float = 0.85
@@ -49,6 +53,9 @@ class Settings(BaseSettings):
     # sent to the model; the cap keeps one evaluation bounded.
     semantic_page_threshold: float = 0.6
     semantic_max_pages: int = 60
+    # Read-only semantic sample after a finished task, capped so it never grows
+    # into a second full review; it must not delay the finished PDF or download.
+    semantic_sample_pages: int = 20
     s3_endpoint: str = ""
     s3_access_key: str = ""
     s3_secret_key: str = ""

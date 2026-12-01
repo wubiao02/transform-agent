@@ -5,7 +5,7 @@ import re
 import time
 from pathlib import Path, PurePosixPath
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, case, or_, select, update
 
 from .config import settings
 from .db import SessionLocal
@@ -18,8 +18,10 @@ from .models import Job, KnowledgeDocument, ManualAsset, uid
 from .modules import manual_pdf
 from .modules.document_structure import (attach_context, build_cross_page_candidate, cache_key,
                                          page_audit, validate_cross_page_translation_mapping)
-from .modules.quality import check, numeric_difference, numeric_layout_issues
-from .modules.numeric_repair import repair_numeric_translation, POLICY_VERSION
+from .modules.quality import numeric_layout_issues
+from .modules.rule_engine import check_block, check_page
+from .modules.disposal import dispose_pages, enqueue_semantic_sampling
+from .modules.semantic_review import semantic_available, semantic_issues
 from .modules.retrieval import (exact_memory_candidates, glossary, search,
                                 select_exact_memory)
 from .modules.rag_indexing import index_structure_blocks
@@ -31,7 +33,7 @@ LEASE_SECONDS = max(900, settings.model_timeout * 2)
 MAX_RAG_EXPANSION_CHARS = 4000
 # Stop a runaway model that keeps producing unusable output instead of burning the whole document.
 MAX_CONSECUTIVE_DEFECTS = 5
-WORK_KINDS = ("pdf_translation", "manual_evaluation", "rag_index_batch")
+WORK_KINDS = ("pdf_translation", "manual_evaluation", "rag_index_batch", "semantic_sampling")
 
 
 class TaskPaused(Exception):
@@ -52,8 +54,11 @@ def claim():
                                      Job.status == "pausing", Job.lease_until < now)
                    .values(status="paused", lease_until=0, lease_token=""))
         db.commit()
+        # User-facing translation/evaluation work goes first; read-only semantic
+        # sampling is background and must never delay it.
+        background = case((Job.kind == "semantic_sampling", 1), else_=0)
         row = db.execute(select(Job.id, Job.kind).where(Job.kind.in_(WORK_KINDS), available)
-                         .order_by(Job.created_at).limit(1)).first()
+                         .order_by(background, Job.created_at).limit(1)).first()
         if not row:
             return None
         token = uid()
@@ -277,8 +282,6 @@ def process(task_id, token):
         failed_positions = {(issue.get('page'), issue.get('segment')) for issue in translation_issues}
         cache = {cache_key(b): b["text"] for page in pages for index, b in enumerate(page["blocks"])
                  if not b.get('structure_version') or (page['page'], index) not in failed_positions}
-        numeric_cache = {cache_key(b): b['numeric_review'] for page in pages for b in page['blocks']
-                         if b.get('numeric_review', {}).get('version') == POLICY_VERSION}
         margins = None
         next_blocks = None
         for page_index in range(len(pages), task.total):
@@ -307,7 +310,6 @@ def process(task_id, token):
                     if decision:
                         references_by_key[key] = {"citations": decision["references"], "scope": "segment"}
                         cache[key] = decision["memory"].target
-                    numeric_cache.pop(key, None)
             cross_page_candidates = []
             if pages and any(b.get('structure_version') for b in blocks):
                 candidate = build_cross_page_candidate(pages[-1].get('blocks', ()), blocks)
@@ -344,7 +346,6 @@ def process(task_id, token):
                                           "reference_scope": "segment",
                                           "translation_provenance": previous_memory["provenance"]}
                         previous_block.pop("numeric_review", None)
-                        numeric_cache.pop(previous_key, None)
                         pages[-1]["blocks"][previous_index] = previous_block
                         previous_page_number = pages[-1]["page"]
                         issue_id = f"output-{previous_page_number - 1}-{previous_index}"
@@ -354,16 +355,10 @@ def process(task_id, token):
                         quality_issues[:] = [issue for issue in quality_issues
                                              if not (issue.get("page") == previous_page_number
                                                      and issue.get("segment") == previous_index)]
-                        for warning_index, warning in enumerate(check(previous_block["source"],
-                                                                      previous_block["text"], terms)):
-                            quality_issues.append({
-                                "id": f"quality-{previous_page_number - 1}-{previous_index}-{warning_index}",
-                                "page": previous_page_number, "segment": previous_index,
-                                "type": "数字单位" if "数字" in warning else "术语" if "术语" in warning else "标记",
-                                "severity": "待复核", "title": warning,
-                                "explanation": "确定性规则检查，请结合原文复核。",
-                                "source": previous_block["source"], "machine": previous_block["text"], "human": "",
-                            })
+                        quality_issues.extend(check_block(
+                            previous_block["source"], previous_block["text"], terms=terms,
+                            source_language=source_language, target_language=target,
+                            page=previous_page_number, segment=previous_index))
                     if previous_memory or current_memory:
                         candidate['status'] = 'approved_memory_precedence'
                     else:
@@ -484,19 +479,6 @@ def process(task_id, token):
                                     f"（最后一段：{defect.get('reason') or '模型输出无效'}）"))
                 else:
                     consecutive_defects = 0
-                numeric_review = numeric_cache.get(key) if provider == 'ollama' else None
-                if (provider != 'demo' and not defect and not memory_decision
-                        and block.get('disposition') != 'preserve' and numeric_review is None):
-                    if numeric_difference(block['source'], result['text']) is not None:
-                        references = rag_references(block['source'], block.get('context'))
-                        revised, numeric_review = repair_numeric_translation(
-                            block['source'], result['text'], source_language, target, terms, references, '汽车说明书',
-                            context=block.get('context', {'previous_source': blocks[index - 1]['source'] if index else '',
-                                     'next_source': blocks[index + 1]['source'] if index + 1 < len(blocks) else ''}),
-                            heartbeat=lambda: checkpoint(db, task_id, token))
-                        result['text'] = revised
-                        cache[key] = revised
-                        numeric_cache[key] = numeric_review
                 if block.get('unit_id') in cross_page_translations:
                     cross_page_translations[block['unit_id']] = result['text']
                 saved_block = {**block, "text": result["text"]}
@@ -506,16 +488,10 @@ def process(task_id, token):
                     saved_block["reference_scope"] = reference_record["scope"]
                 if memory_decision:
                     saved_block["translation_provenance"] = memory_decision["provenance"]
-                if numeric_review:
-                    saved_block['numeric_review'] = numeric_review
                 translated_blocks.append(saved_block)
-                warnings = check(block["source"], result["text"], terms)
-                for warning_index, warning in enumerate(warnings):
-                    quality_issues.append({"id": f"quality-{page_index}-{index}-{warning_index}", "page": page_index + 1,
-                                           "segment": index,
-                                           "type": "数字单位" if "数字" in warning else "术语" if "术语" in warning else "标记",
-                                           "severity": "待复核", "title": warning, "explanation": "确定性规则检查，请结合原文复核。",
-                                           "source": block["source"], "machine": result["text"], "human": ""})
+                quality_issues.extend(check_block(
+                    block["source"], result["text"], terms=terms, source_language=source_language,
+                    target_language=target, page=page_index + 1, segment=index))
             # Failed contextual outputs must be retried on a later page, not reused as translations.
             if structure:
                 for failed_key in defects_by_key:
@@ -525,24 +501,12 @@ def process(task_id, token):
                 previous_block = previous_page['blocks'][cross_page_previous]
                 previous_key = cache_key(previous_block)
                 previous_text = cross_page_translations[previous_block['unit_id']]
-                previous_numeric_review = None
-                if numeric_difference(previous_block['source'], previous_text) is not None:
-                    references = rag_references(previous_block['source'], previous_block.get('context'))
-                    previous_text, previous_numeric_review = repair_numeric_translation(
-                        previous_block['source'], previous_text, source_language, target, terms,
-                        references, '汽车说明书', context=previous_block.get('context', {}),
-                        heartbeat=lambda: checkpoint(db, task_id, token))
                 updated_previous = {**previous_block, 'text': previous_text}
                 reference_record = references_by_key.get(previous_key)
                 if reference_record:
                     updated_previous['references'] = reference_record['citations']
                     updated_previous['reference_scope'] = reference_record['scope']
-                if previous_numeric_review:
-                    updated_previous['numeric_review'] = previous_numeric_review
-                    numeric_cache[previous_key] = previous_numeric_review
-                else:
-                    updated_previous.pop('numeric_review', None)
-                    numeric_cache.pop(previous_key, None)
+                updated_previous.pop('numeric_review', None)
                 previous_page['blocks'][cross_page_previous] = updated_previous
                 cache[previous_key] = previous_text
                 previous_page_number = previous_page['page']
@@ -552,18 +516,22 @@ def process(task_id, token):
                 quality_issues[:] = [issue for issue in quality_issues
                                      if not (issue.get('page') == previous_page_number
                                              and issue.get('segment') == cross_page_previous)]
-                for warning_index, warning in enumerate(check(previous_block['source'], previous_text, terms)):
-                    quality_issues.append({
-                        'id': f"quality-{previous_page_number - 1}-{cross_page_previous}-{warning_index}",
-                        'page': previous_page_number, 'segment': cross_page_previous,
-                        'type': '数字单位' if '数字' in warning else '术语' if '术语' in warning else '标记',
-                        'severity': '待复核', 'title': warning,
-                        'explanation': '确定性规则检查，请结合原文复核。',
-                        'source': previous_block['source'], 'machine': previous_text, 'human': '',
-                    })
+                quality_issues.extend(check_block(
+                    previous_block['source'], previous_text, terms=terms,
+                    source_language=source_language, target_language=target,
+                    page=previous_page_number, segment=cross_page_previous))
+            quality_issues.extend(check_page({"page": page_index + 1, "blocks": translated_blocks}))
             pages.append({"page": page_index + 1, "blocks": translated_blocks,
                           **({'structure': structure} if structure else {}),
                           **({'cross_page_candidates': cross_page_candidates} if cross_page_candidates else {})})
+            checkpoint(db, task_id, token, completed=len(pages),
+                       result={"pages": pages, "quality_issues": quality_issues,
+                               "translation_issues": translation_issues,
+                               "layout_issues": numeric_layout_issues(pages) + translation_issues})
+        if settings.model_provider != "demo":
+            pages, quality_issues, _ = dispose_pages(
+                pages, terms=terms, source_language=source_language, target_language=target,
+                heartbeat=lambda: checkpoint(db, task_id, token))
             checkpoint(db, task_id, token, completed=len(pages),
                        result={"pages": pages, "quality_issues": quality_issues,
                                "translation_issues": translation_issues,
@@ -575,6 +543,9 @@ def process(task_id, token):
                            "translation_issues": translation_issues,
                            "layout_issues": numeric_layout_issues(pages) + translation_issues + layout_issues,
                            "evaluations": []})
+        # The finished PDF is already downloadable; semantic sampling is a separate
+        # read-only job that only appends review records afterwards.
+        enqueue_semantic_sampling(db, task_id, task.organization_id)
 
 
 def _rag_batch_counts(files):
@@ -828,6 +799,85 @@ def process_rag_index_batch(task_id, token):
             raise TaskLeaseLost("任务租约已失效")
 
 
+def process_semantic_sampling(job_id, token):
+    """Read-only semantic sample over blocks the rule engine did not flag.
+
+    Runs as its own queued job after the task has succeeded, so the finished
+    PDF and its download are never delayed by it. It only appends review
+    records; it never rewrites translations or re-renders the PDF.
+    """
+    with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        task = db.get(Job, job.payload.get("task_id"))
+        if not task or task.kind != "pdf_translation" or task.organization_id != job.organization_id:
+            raise RuntimeError("翻译任务不存在")
+        if task.status != "succeeded":
+            raise RuntimeError("请等待翻译完成后再做语义抽检")
+
+        def finish(status, **values):
+            changed = db.execute(update(Job).where(Job.id == job_id, Job.lease_token == token,
+                                                   Job.status == "running")
+                                 .values(status=status, lease_until=0, lease_token="", **values))
+            db.commit()
+            if not changed.rowcount:
+                raise TaskLeaseLost("任务租约已失效")
+
+        if not semantic_available():
+            finish("succeeded", completed=100, result={"stage": "跳过", "reason": "当前模型不支持语义复核"})
+            return
+
+        issues = list((task.result or {}).get("quality_issues", []))
+        flagged = {(issue.get("page"), issue.get("segment")) for issue in issues
+                   if issue.get("segment") is not None}
+        sampled = []
+        for page in (task.result or {}).get("pages", []):
+            blocks = page.get("blocks") or []
+            reviewable = [index for index, block in enumerate(blocks)
+                          if (page.get("page"), index) not in flagged
+                          and (block.get("source") or "").strip() and (block.get("text") or "").strip()]
+            if reviewable:
+                sampled.append((page, blocks, reviewable))
+            if len(sampled) >= settings.semantic_sample_pages:
+                break
+
+        added, failed, consecutive = 0, 0, 0
+        for position, (page, blocks, reviewable) in enumerate(sampled):
+            checkpoint(db, job_id, token, completed=round(100 * position / max(1, len(sampled))))
+            try:
+                findings = semantic_issues(
+                    blocks, source_language=task.payload.get("source_language", "auto"),
+                    target_language=task.payload.get("language", ""),
+                    domain=task.payload.get("domain", "technical manual"))
+            except ModelError:
+                failed += 1
+                consecutive += 1
+                if consecutive >= 3:
+                    break
+                continue
+            consecutive = 0
+            allowed = set(reviewable)
+            for finding in findings:
+                index = finding.get("index")
+                if index not in allowed:
+                    continue
+                issue_id = f"semantic-{page.get('page')}-{index}"
+                if any(item.get("id") == issue_id for item in issues):
+                    continue
+                block = blocks[index]
+                issues.append({"id": issue_id, "page": page.get("page"), "segment": index,
+                               "tier": "语义", "type": finding["type"], "severity": "待复核",
+                               "title": "语义抽检：" + finding["type"],
+                               "explanation": finding.get("explanation", ""),
+                               "source": block.get("source", ""), "machine": block.get("text", ""),
+                               "human": "", "status": "pending", "origin": "语义抽检"})
+                added += 1
+        task.result = {**(task.result or {}), "quality_issues": issues}
+        db.commit()
+        finish("succeeded", completed=100,
+               result={"stage": "语义抽检完成", "sampled_pages": len(sampled), "added": added,
+                       "failed_pages": failed})
+
+
 def process_evaluation(job_id, token):
     """Run a queued meaning review and append its result to the translation task."""
     with SessionLocal() as db:
@@ -885,6 +935,8 @@ def run_once():
             kind = job.kind
         if kind == "manual_evaluation":
             process_evaluation(task_id, token)
+        elif kind == "semantic_sampling":
+            process_semantic_sampling(task_id, token)
         elif kind == "rag_index_batch":
             process_rag_index_batch(task_id, token)
         else:

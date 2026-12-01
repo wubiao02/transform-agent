@@ -23,6 +23,13 @@ _UNITS = {
     'kg': '千克', 'kilograms': '千克', '公斤': '千克', '千克': '千克',
     'lbs': '磅', 'lb': '磅', 'pounds': '磅', '磅': '磅', 'kpa': '千帕', '千帕': '千帕', 'psi': 'psi',
     'km/h': '公里/小时', 'kilometers per hour': '公里/小时', '公里/小时': '公里/小时',
+    # Localized unit symbols: the same physical unit must not be reported as a
+    # difference merely because it is written in the target language.
+    'кг': '千克', 'км/ч': '公里/小时', 'км': '公里', 'см': '厘米', 'мм': '毫米', 'м': '米',
+    'л': '升', 'г': '克', 'ч': '小时', 'мин': '分钟', 'сек': '秒',
+    'l': '升', 'g': '克',
+    'كغ': '千克', 'كم/س': '公里/小时', 'كم': '公里', 'سم': '厘米', 'مم': '毫米', 'م': '米',
+    'ل': '升', 'غ': '克',
     'm/s': '米/秒', 'meters per second': '米/秒', '米/秒': '米/秒',
     'mph': '英里/小时', 'miles per hour': '英里/小时',
     # Chinese counters carry no physical unit; they still make the number a
@@ -86,6 +93,12 @@ def quantities(text: str) -> Counter:
     value = re.sub(r'^\s*\d{1,4}\s*(?:[、)]|\.(?!\d))\s*', '', value)
     value = re.sub(r'^\s*\d{1,4}\s*[|｜]\s*', '', value)
     value = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', value)
+    # Decimal comma ("1,5 m") is a decimal mark, not a thousands separator.
+    value = re.sub(r'(?<=\d),(?=\d{1,2}(?!\d))', '.', value)
+    # Thousands grouping with a space ("10 000") is one number.
+    value = re.sub(r'(?<=\d)[ \u00a0](?=\d{3}(?!\d))', '', value)
+    # A space between the sign and the number is layout, not a different value.
+    value = re.sub(r'(?<![\w)])([+-])[ \t]+(?=\d)', r'\1', value)
     # A PDF line break may fall inside "45km/h"; rejoin compound units first.
     value = re.sub(r'(?<=\d)(km|m)\s*/\s*(h|s)\b', r'\1/\2', value)
     value = _PRODUCT_360.sub(' ', value)
