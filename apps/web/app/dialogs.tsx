@@ -67,7 +67,7 @@ export function ReferenceModal({ task, onClose, onStart }: { task: Task; onClose
           </div>
         )}
         <div className="modal-tip">
-          {translationPages(task) < task.pages ? `本任务仅翻译前 ${translationPages(task)} 页；参考译文会自动按内容对页，但至少需包含 ${translationPages(task)} 页。其余页不参与对比。` : '系统先按内容自动对应页面，再按段落对齐参考译文；差异仅作为待复核候选，人工确认后才计入准确率。'}上传文件默认不会加入共享知识库，需为可复制文本的 PDF（扫描件无法对比）。
+          {translationPages(task) < task.pages ? `本任务仅翻译前 ${translationPages(task)} 页；参考译文会自动按内容对页，但至少需包含 ${translationPages(task)} 页。其余页不参与对比。` : '系统先按内容自动对应页面，再按段落对齐参考译文；差异仅作为待复核候选，人工确认后才计入准确率。'}参考译文仅用于本次任务对比，不进入 RAG 知识库，需为可复制文本的 PDF（扫描件无法对比）。
         </div>
         <div className="modal-footer">
           <button className="secondary-button" onClick={onClose} disabled={busy}>

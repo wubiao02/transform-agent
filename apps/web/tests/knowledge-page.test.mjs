@@ -12,7 +12,7 @@ globalThis.getComputedStyle = dom.window.getComputedStyle.bind(dom.window)
 globalThis.requestAnimationFrame = dom.window.requestAnimationFrame.bind(dom.window)
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
-const { cleanup, fireEvent, render, waitFor } = await import('@testing-library/react')
+const { cleanup, render, waitFor } = await import('@testing-library/react')
 const { KnowledgeBase } = await import('../app/workspace.tsx')
 const originalFetch = globalThis.fetch
 const originalInterval = window.setInterval.bind(window)
@@ -23,24 +23,21 @@ beforeEach(() => {
   window.setInterval = () => 0
   globalThis.fetch = async (input, options = {}) => {
     const path = new URL(input, 'http://localhost:3000').pathname
-    const method = options.method || 'GET'
-    requests.push({ path, method })
-    if (path === '/api/health') return Response.json({ model_provider: 'ollama', model_name: 'qwen3.5:4b' })
-    if (path === '/api/manuals/references' && method === 'POST') {
-      return Response.json({ id: 'ref-1', name: 'N80KS-E02西班牙语20260922.pdf', pages: 1, size_bytes: 1,
-        language: '西班牙语', product: 'N80KS-E02', version: '未标注', original_id: '', created_at: 1, status: 'ready' })
-    }
+    requests.push({ path, method: options.method || 'GET' })
     return Response.json([])
   }
 })
 afterEach(() => { cleanup(); globalThis.fetch = originalFetch; window.setInterval = originalInterval })
 after(() => dom.window.close())
 
-test('uploading a reference posts it automatically without filling metadata', async () => {
+test('knowledge page is limited to RAG ingestion without a reference library', async () => {
   const { container } = render(React.createElement(KnowledgeBase))
-  const input = container.querySelector('input[accept=".pdf,application/pdf"]')
-  fireEvent.change(input, {
-    target: { files: [new File(['synthetic PDF'], 'N80KS-E02西班牙语20260922.pdf', { type: 'application/pdf' })] },
-  })
-  await waitFor(() => assert.ok(requests.some((item) => item.path === '/api/manuals/references' && item.method === 'POST')))
+
+  await waitFor(() => assert.ok(requests.some((item) => item.path === '/api/knowledge/source-batches')))
+  assert.ok(container.textContent.includes('知识文档入库'))
+  assert.ok(container.textContent.includes('批量资料索引准备'))
+  assert.equal(container.textContent.includes('人工参考译文库'), false)
+  assert.equal(container.textContent.includes('查看文档'), false)
+  assert.equal(requests.some((item) => item.path.startsWith('/api/manuals/references')), false)
+  assert.equal(requests.some((item) => item.path === '/api/manuals/uploads'), false)
 })
