@@ -1,6 +1,7 @@
 export type Asset = {
   id: string; name: string; pages: number; size_bytes: number; language: string;
   product: string; version: string; original_id: string; created_at: number; status: string;
+  kind?: 'source' | 'reference' | 'comparison';
 }
 export type UploadedFile = { id: string; name: string; size: string; pages: number }
 export type Issue = { id: string; page: number; type: string; severity: string; level?: 'S1' | 'S2' | 'S3'; title: string; explanation: string; source: string; machine: string; human: string; segment?: number | null; reference_page?: number | null; machine_chars?: number; human_chars?: number; retry_count?: number; original_machine?: string; last_candidate?: string }
