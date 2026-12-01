@@ -65,6 +65,7 @@ def output_path(task):
 
 def asset_dict(asset):
     return {"id": asset.id, "name": asset.name, "size_bytes": asset.size, "pages": asset.pages,
+            "kind": asset.kind,
             "language": asset.language, "product": asset.product, "version": asset.version,
             "original_id": asset.original_id, "created_at": asset.created_at, "status": "ready"}
 
@@ -331,8 +332,13 @@ def page_preview(task_id: str, page: int, translated: bool = False, user: User =
 
 @router.get("/references")
 def references(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return [asset_dict(asset) for asset in db.scalars(select(ManualAsset).where(ManualAsset.organization_id == user.organization_id,
-            ManualAsset.kind == "reference").order_by(ManualAsset.created_at.desc()).limit(500))]
+    # The library lists both kinds: references uploaded before the workbench entry
+    # existed (kind="reference") and references uploaded through a task
+    # (kind="comparison"). Both are readable; only the latter is bound to a task.
+    return [asset_dict(asset) for asset in db.scalars(select(ManualAsset).where(
+        ManualAsset.organization_id == user.organization_id,
+        ManualAsset.kind.in_(("reference", "comparison"))
+    ).order_by(ManualAsset.created_at.desc()).limit(500))]
 
 
 class ReferenceMetadataInput(BaseModel):
