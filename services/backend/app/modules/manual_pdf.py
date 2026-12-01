@@ -2,6 +2,7 @@
 import html
 import difflib
 import importlib
+import logging
 import re
 import tempfile
 from statistics import median
@@ -10,6 +11,8 @@ from uuid import uuid4
 
 from ..config import settings
 from .alibaba_ocr import ocr_lines as _ocr_lines, table_structures as _table_structures
+
+logger = logging.getLogger(__name__)
 
 
 def pdf_module():
@@ -285,7 +288,15 @@ def page_blocks(path: Path, page_index: int, margins=None):
                 originals.append(original)
         images = page.get_image_info()
         if images:
-            _merge_ocr_lines(originals, _ocr_lines(path, page_index, page_index + 1, page.rect), pdf)
+            try:
+                _merge_ocr_lines(originals, _ocr_lines(path, page_index, page_index + 1, page.rect), pdf)
+            except RuntimeError as exc:
+                # OCR is an enhancement, not a prerequisite: a missing credential or a
+                # DocMind service failure must not fail a whole multi-page translation.
+                # The page keeps its original image and the reason stays visible as a
+                # review note instead of being silently dropped.
+                logger.warning("page %s OCR skipped: %s", page_index + 1, type(exc).__name__)
+                table_notes.append("图片内文字识别未执行，已保留原图并需人工复核：" + str(exc)[:160])
         if images or (not cells and _aligned_multicolumn_candidate(originals)):
             try:
                 structures = _table_structures(path, page_index, page_index + 1, page.rect)

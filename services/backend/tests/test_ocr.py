@@ -299,6 +299,32 @@ def test_docmind_failed_job_returns_clear_error(tmp_path, monkeypatch):
         alibaba_ocr.ocr_lines(source, 0, 1, pdf.Rect(0, 0, 300, 200))
 
 
+def page_with_text_and_image(path):
+    with pdf.open() as document:
+        page = document.new_page(width=300, height=200)
+        page.insert_text((20, 40), "printed text")
+        pixmap = page.get_pixmap(matrix=pdf.Matrix(1.5, 1.5), alpha=False)
+        page.insert_image(pdf.Rect(120, 80, 280, 190), stream=pixmap.tobytes("png"))
+        document.save(path)
+
+
+def test_page_blocks_degrades_when_docmind_is_not_configured(tmp_path, monkeypatch):
+    from app.config import settings
+
+    source = tmp_path / "manual.pdf"
+    page_with_text_and_image(source)
+    monkeypatch.setattr(settings, "alibaba_cloud_access_key_id", "")
+    monkeypatch.setattr(settings, "alibaba_cloud_access_key_secret", "")
+    alibaba_ocr.clear_cache()
+
+    blocks = manual_pdf.page_blocks(source, 0)
+
+    assert any(block["source"].startswith("printed") for block in blocks)
+    notes = [note for block in blocks for note in block["structure_notes"]]
+    assert any("图片内文字识别未执行" in note for note in notes)
+    assert not any(block.get("ocr_evidence") for block in blocks)
+
+
 def test_image_only_pdf_is_accepted_and_docmind_evidence_keeps_coordinates(tmp_path, monkeypatch):
     source = tmp_path / "scan.pdf"
     scanned_label(source)
