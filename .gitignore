@@ -10,7 +10,6 @@ __pycache__/
 *.pyc
 *.tsbuildinfo
 .DS_Store
-.idea/
 
 # 本地任务产物与原始大文件，不入库
 output/

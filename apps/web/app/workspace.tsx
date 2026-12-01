@@ -2,9 +2,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon, FileDrop, languages } from './prototype'
 import { TaskIdentifier } from './task-id'
-import { api, UploadedFile, Task, taskLabel, uploadPDF, errorText, sizeLabel, pageScopeLabel, translationPages } from './api'
+import { api, Asset, UploadedFile, Task, taskLabel, uploadPDF, errorText, sizeLabel, dateLabel, pageScopeLabel, translationPages } from './api'
+const formatSize = sizeLabel
 const sourceLabels: Record<string, string> = { zh: '中文', en: '英语', ja: '日语', de: '德语', fr: '法语', es: '西班牙语', pt: '葡萄牙语', ru: '俄语', ko: '韩语', ar: '阿拉伯语' }
 
+type KbItem = { id: string; name: string; product: string; version: string; language: string; pages: number; updated: string; original: string; status: string }
 type RagSourceMetadata = { product: string; model_year: string; version: string; market: string; language: string; document_date: string; warnings: string[] }
 type RagSourceItem = { path: string; name: string; size_bytes: number; modified_ns: string; sha256: string; metadata: RagSourceMetadata; duplicate_of: string; scan_error: string }
 type RagSourceScan = { items: RagSourceItem[]; total: number; scanned: number; failed: number; duplicates: number }
@@ -26,6 +28,7 @@ type RagTiming = {
   resources?: { rss_mb?: number; cpu_percent?: number }
 }
 type RagSourceBatchFile = { path: string; name: string; size_bytes: number; status: string; stage?: string; progress?: { stage: string; completed: number; total: number | null }; error: string; duplicate_of: string; chunk_count?: number; metadata: RagSourceMetadata; timing?: RagTiming }
+function kbItem(asset: Asset): KbItem { return { ...asset, original: asset.original_id, updated: dateLabel(asset.created_at), status: '可用于评估' } }
 function durationLabel(value?: number) { return value == null ? '' : `${(value / 1000).toFixed(value >= 10000 ? 1 : 2)} 秒` }
 function RagTimingView({ timing }: { timing?: RagTiming }) {
   if (!timing) return null
@@ -525,7 +528,15 @@ export function Workspace({
   )
 }
 
+type PendingReference = UploadedFile & {
+  id: string
+  state: 'uploading' | 'failed'
+  error: string
+  raw: File
+}
+
 export function KnowledgeBase() {
+  const [items, setItems] = useState<KbItem[]>([])
   const [sourceItems, setSourceItems] = useState<RagSourceItem[]>([])
   const [selectedSourcePaths, setSelectedSourcePaths] = useState<Set<string>>(new Set())
   const [sourceSummary, setSourceSummary] = useState<Omit<RagSourceScan, 'items'> | null>(null)
@@ -543,11 +554,18 @@ export function KnowledgeBase() {
   const knowledgeInput = useRef<HTMLInputElement>(null)
   const [sourceScanMessage, setSourceScanMessage] = useState('')
   const [sourceScanError, setSourceScanError] = useState(false)
+  const [pending, setPending] = useState<PendingReference[]>([])
+  const [query, setQuery] = useState('')
+  const [statusFilter, setStatusFilter] = useState('全部状态')
+  const [message, setMessage] = useState('')
+  const input = useRef<HTMLInputElement>(null)
+  const [originals, setOriginals] = useState<Asset[]>([])
+  const [languageFilter, setLanguageFilter] = useState('全部语言')
   useEffect(() => {
     let active = true
-    api<RagSourceBatch[]>('/knowledge/source-batches')
-      .then(batches => { if (active) setSourceBatches(batches) })
-      .catch(error => { if (active) { setSourceScanError(true); setSourceScanMessage(errorText(error)) } })
+    Promise.all([api<Asset[]>('/manuals/references'), api<Asset[]>('/manuals/uploads'), api<RagSourceBatch[]>('/knowledge/source-batches')])
+      .then(([references, uploads, batches]) => { if (active) { setItems(references.map(kbItem)); setOriginals(uploads); setSourceBatches(batches) } })
+      .catch(error => { if (active) setMessage(errorText(error)) })
     return () => { active = false }
   }, [])
 
@@ -748,12 +766,67 @@ export function KnowledgeBase() {
     return () => window.clearInterval(timer)
   }, [hasActiveBatch, expandedBatchId])
 
+  const receiveFiles = async (files: FileList | File[]) => {
+    const accepted: PendingReference[] = []
+    Array.from(files).forEach((selected) => {
+      if (selected.type !== 'application/pdf' && !selected.name.toLowerCase().endsWith('.pdf')) {
+        setMessage(`${selected.name} 不是 PDF，已跳过。`)
+        return
+      }
+      if (items.some((item) => item.name === selected.name)) {
+        setMessage(`${selected.name} 已有记录，未覆盖现有版本。`)
+        return
+      }
+      if (selected.size > 500 * 1024 * 1024) { setMessage(`${selected.name} 超过 500 MB，已跳过。`); return }
+      accepted.push({
+        id: crypto.randomUUID(),
+        name: selected.name,
+        size: formatSize(selected.size),
+        pages: 0,
+        state: 'uploading',
+        error: '',
+        raw: selected,
+      })
+    })
+    if (!accepted.length) return
+    setPending((current) => [...current, ...accepted])
+    setMessage(`正在上传 ${accepted.length} 份参考译文，自动识别并入库…`)
+    let failed = 0
+    for (const item of accepted) {
+      const body = new FormData()
+      body.append('file', item.raw)
+      try {
+        const reference = await api<Asset>('/manuals/references', { method: 'POST', body })
+        setItems((current) => [kbItem(reference), ...current])
+        setPending((current) => current.filter((entry) => entry.id !== item.id))
+      } catch (error) {
+        failed++
+        setPending((current) => current.map((entry) => entry.id === item.id
+          ? { ...entry, state: 'failed', error: errorText(error) } : entry))
+      }
+    }
+    setMessage(failed ? `${failed} 份上传失败，可删除后重试。` : '参考译文已自动识别并入库，无需填写。')
+  }
+
+  const filteredItems = items.filter((item) => {
+    const matches = `${item.name}${item.product}${item.version}${item.language}`
+      .toLowerCase()
+      .includes(query.toLowerCase())
+    return matches && (statusFilter === '全部状态' || statusFilter === item.status) && (languageFilter === '全部语言' || item.language === languageFilter)
+  })
   return (
     <main className="main">
       <header className="page-header">
         <div>
           <h1>知识库</h1>
-          <p>知识库用于 RAG 检索：上传知识文档或扫描资料目录，完成解析、分块并写入向量库</p>
+          <p>上传人工参考译文，用于后续翻译质量对比</p>
+        </div>
+        <div className="header-stat">
+          <Icon name="database" />
+          <div>
+            <strong>{items.length}</strong>
+            <span>份可用参考译文</span>
+          </div>
         </div>
       </header>
 
@@ -884,6 +957,198 @@ export function KnowledgeBase() {
             </div>}
           </div>)}
         </div>}
+      </section>
+
+      <section className="card kb-upload">
+        <div className="section-heading">
+          <div>
+            <span className="step">
+              <Icon name="plus" size={17} />
+            </span>
+            <h2>上传参考译文（自动识别并入库）</h2>
+          </div>
+          <span>支持多选；上传后自动识别并解析入库，不需要填写</span>
+        </div>
+        <div
+          className="drop-zone kb-multi-drop"
+          onClick={() => input.current?.click()}
+          onDragOver={(event) => event.preventDefault()}
+          onDrop={(event) => {
+            event.preventDefault()
+            receiveFiles(event.dataTransfer.files)
+          }}
+        >
+          <input
+            ref={input}
+            type="file"
+            multiple
+            accept=".pdf,application/pdf"
+            onChange={(event) => event.target.files && receiveFiles(event.target.files)}
+          />
+          <div className="upload-symbol">
+            <Icon name="upload" size={22} />
+          </div>
+          <div>
+            <p>
+              拖拽参考 PDF 到这里，或 <button>选择本地文件</button>
+            </p>
+            <span>文件不会仅因上传就自动视为可信人工译文</span>
+          </div>
+        </div>
+        {message && (
+          <div
+            className={
+              message.includes('跳过') || message.includes('未覆盖')
+                ? 'inline-message error'
+                : 'inline-message'
+            }
+          >
+            <Icon
+              name={message.includes('跳过') || message.includes('未覆盖') ? 'alert' : 'check'}
+              size={16}
+            />
+            {message}
+          </div>
+        )}
+        {pending.length > 0 && (
+          <div className="pending-library">
+            <div className="pending-title">
+              <div>
+                <strong>正在处理</strong>
+                <span>{pending.length} 份文件</span>
+              </div>
+            </div>
+            {pending.map((item) => (
+              <div className="pending-row" key={item.id}>
+                <div className="pending-file">
+                  <div className="file-icon">
+                    <Icon name="file" size={19} />
+                  </div>
+                  <div>
+                    <strong>{item.name}</strong>
+                    <span>{item.size}</span>
+                    {item.error && <span className="pending-warning">{item.error}</span>}
+                  </div>
+                </div>
+                <div className={item.state === 'failed' ? 'kb-state missing' : 'kb-state ready'}>
+                  <Icon name={item.state === 'failed' ? 'alert' : 'clock'} size={13} />
+                  {item.state === 'failed' ? '上传失败' : '上传解析中'}
+                </div>
+                <button
+                  className="icon-button"
+                  onClick={() =>
+                    setPending((current) => current.filter((entry) => entry.id !== item.id))
+                  }
+                >
+                  <Icon name="trash" size={16} />
+                </button>
+              </div>
+            ))}
+            <p className="pending-note">
+              上传后自动按文件名识别语言、车型和版本并入库，不需要填写。
+            </p>
+          </div>
+        )}
+      </section>
+
+      <section className="card knowledge-list">
+        <div className="tasks-header">
+          <div>
+            <h2>知识库文档</h2>
+            <span>{items.length} 份文件</span>
+          </div>
+          <div className="filters">
+            <div className="search-box kb-search">
+              <Icon name="search" size={17} />
+              <input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="搜索文件名、产品或版本"
+              />
+            </div>
+            <div className="select-wrap">
+              <select value={languageFilter} onChange={event => setLanguageFilter(event.target.value)}>
+                <option>全部语言</option>
+                {languages.map((item) => (
+                  <option key={item}>{item}</option>
+                ))}
+              </select>
+            </div>
+            <div className="select-wrap">
+              <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                <option>全部状态</option>
+                <option>待补充</option>
+                <option>解析中</option>
+                <option>可用于评估</option>
+                <option>入库失败</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div className="table-wrap">
+          <table className="kb-table">
+            <thead>
+              <tr>
+                <th>文件名</th>
+                <th>产品 / 车型</th>
+                <th>语言</th>
+                <th>内容版本</th>
+                <th>关联原文</th>
+                <th>入库状态</th>
+                <th>上传时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredItems.map((item) => (
+                <tr key={item.id}>
+                  <td>
+                    <div className="table-file">
+                      <span>
+                        <Icon name="file" size={17} />
+                      </span>
+                      <strong>{item.name}</strong>
+                    </div>
+                  </td>
+                  <td>
+                    <span className="product-tag">{item.product}</span>
+                  </td>
+                  <td>{item.language}</td>
+                  <td>{item.version}</td>
+                  <td className="linked-original">{originals.find(asset => asset.id === item.original)?.name || '关联原文'}</td>
+                  <td>
+                    <span
+                      className={`kb-state ${item.status === '可用于评估' ? 'ready' : 'parsing'}`}
+                    >
+                      {item.status === '可用于评估' ? (
+                        <Icon name="check" size={13} />
+                      ) : (
+                        <span className="loading-ring tiny" />
+                      )}
+                      {item.status}
+                    </span>
+                  </td>
+                  <td className="date">{item.updated}</td>
+                  <td>
+                    <a className="text-action" href={`/api/manuals/assets/${item.id}/pdf`} target="_blank" rel="noreferrer">查看文档</a>
+                    <button className="more-button" aria-label="文档信息" onClick={() => setMessage(`${item.name} · ${item.pages} 页 · ${item.language} · 版本 ${item.version}`)}>
+                      <Icon name="more" />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="reference-rule">
+          <div className="rule-icon">
+            <Icon name="database" />
+          </div>
+          <div>
+            <strong>知识库更新不会自动重算历史评分</strong>
+            <p>重新评估时记录实际使用的知识库文档和版本；无适用参考时继续自动评估。</p>
+          </div>
+        </div>
       </section>
     </main>
   )
