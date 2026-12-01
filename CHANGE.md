@@ -796,3 +796,10 @@
 - 对比上一版本补齐的短板：v103 仍保留只读参考库，但库既不能被评估选中、也没有进入 RAG，浏览与下载入口没有实际用途，反而让用户误以为它会参与翻译；本轮移除该入口，避免同一份参考在两处出现、状态与用途不一致。
 - 验证结果：`npm run typecheck` 通过；`npm test --workspace apps/web` 14 项通过（含新增知识库页用例）；`npm run build --workspace apps/web` 生产构建通过；后端代码本轮未改，v103 的 API 测试结论仍适用。未在浏览器或已部署容器验证界面。
 - 仍未覆盖：历史 `reference`/`comparison` 数据与文件仍留在库中且无界面入口、无删除接口，会持续占磁盘；同一任务多次上传仍产生多条记录；`apps/web/app/prototype.tsx` 设计预览页仍保留参考库卡片；运行中的 `transformer_web` 容器未重建，线上尚未生效。
+
+## 2026-12-01 13:14:13（北京时间）+v105
+
+- 操作概述：`.gitignore` 增加 `.idea`，忽略个人 IDE 状态；`transform_rag_source/` 内新增只放行自身的 `.gitignore`，目录随仓库保留、248MB 运行时 PDF 与 `_inbox`、`transform-agent` 子目录不入库。无代码、接口或数据变更。
+- 对比上一版本补齐的短板：此前 `transform_rag_source/` 一直显示为未跟踪，误用 `git add .` 会把大文件提交进历史；`.idea/workspace.xml` 属本机 IDE 状态，也不应入库。
+- 验证结果：`git check-ignore -v .idea` 与 `git check-ignore -v transform_rag_source/_inbox` 命中规则；`git ls-files transform_rag_source` 仅返回 `transform_rag_source/.gitignore`；本轮未运行功能测试（仅忽略规则与文档变更）。
+- 仍未覆盖：clone 后需自行准备 RAG 资料；未验证已有目录被忽略内容替换后容器的挂载表现（本轮未重建容器）。
