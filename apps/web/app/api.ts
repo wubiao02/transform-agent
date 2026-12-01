@@ -3,7 +3,7 @@ export type Asset = {
   product: string; version: string; original_id: string; created_at: number; status: string;
 }
 export type UploadedFile = { id: string; name: string; size: string; pages: number }
-export type Issue = { id: string; page: number; type: string; severity: string; level?: 'S1' | 'S2' | 'S3'; title: string; explanation: string; source: string; machine: string; human: string; segment?: number | null; reference_page?: number | null; machine_chars?: number; human_chars?: number; retry_count?: number; original_machine?: string; last_candidate?: string }
+export type Issue = { id: string; page: number; tier?: string; status?: string; origin?: string; type: string; severity: string; level?: 'S1' | 'S2' | 'S3'; title: string; explanation: string; source: string; machine: string; human: string; segment?: number | null; reference_page?: number | null; machine_chars?: number; human_chars?: number; retry_count?: number; original_machine?: string; last_candidate?: string }
 export type Alignment = { machine_segments: number; reference_segments: number; matched: number; unmatched_machine: number; unmatched_reference: number; coverage: number; similarity: number }
 export type EvaluationPage = Alignment & { page: number; flagged: number; reference_page?: number | null; unaligned_machine_segments?: number[]; segment_lengths?: number[] }
 export type PageAlignment = { machine_pages: number; reference_pages: number; matched_pages: number; reference_only_pages: number[] }
@@ -53,6 +53,7 @@ export type Task = {
   translation_pages: number; completed_pages: number;
   score: number | null; source?: string; created: string; created_at: number; error: string; asset_id: string;
   demo: boolean; evaluations: Evaluation[]; layout_issues?: Issue[]; quality_issues?: Issue[];
+  semantic_sampling?: { status: string; result: Record<string, unknown> } | null;
   source_language: string; source_language_label: string; model_provider: string; model_name: string;
   pages_data?: {
     page: number;

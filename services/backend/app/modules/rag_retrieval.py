@@ -135,6 +135,11 @@ def _merge_query_candidates(primary: list[dict], expanded: list[dict]) -> list[d
         row["query_ranks"].get("source", float("inf")), row["id"]))
 
 
+def _bounded_rerank_text(text: str, limit: int) -> str:
+    """Cap cross-encoder input so the 512-token window keeps document text."""
+    return text[:limit] if limit > 0 else text
+
+
 def _rerank_candidates(query: str, fused: list[dict], model_client: RAGModelClient,
                        store: MilvusRAGStore, timings: dict, route_metrics: dict,
                        *, query_expansion: dict | None = None, candidate_limit: int | None = None,
@@ -152,7 +157,10 @@ def _rerank_candidates(query: str, fused: list[dict], model_client: RAGModelClie
         return [], metrics
     started = time.perf_counter()
     candidates = fused[:limit]
-    scores = model_client.rerank(query, [_reranker_document(candidate) for candidate in candidates])
+    rerank_query = _bounded_rerank_text(query, settings.rag_rerank_query_chars)
+    documents = [_bounded_rerank_text(_reranker_document(candidate), settings.rag_rerank_doc_chars)
+                 for candidate in candidates]
+    scores = model_client.rerank(rerank_query, documents)
     timings["reranker"] = round((time.perf_counter() - started) * 1000)
     started = time.perf_counter()
     ranked = sorted(zip(candidates, scores), key=lambda pair: float(pair[1]), reverse=True)

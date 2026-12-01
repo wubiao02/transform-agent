@@ -73,6 +73,12 @@ def test_speed_unit_loss_and_reversed_lower_bound_are_detected(source, target):
     ('发动机型号及出厂编号①标签', 'Engine model and serial number label'),
     ('166 | 熄火闭锁', 'Engine-off lock'),
     ('2个或2个以上备胎', 'two or more spare tires'),
+    ('1.5m', '1,5 m'),
+    ('1kg', '1 кг'),
+    ('10000', '10 000'),
+    ('- 30℃', '-30°C'),
+    ('10L', '10 л'),
+    ('5km', '5 كم'),
 ])
 def test_range_word_count_and_layout_equivalents_are_not_review_records(source, target):
     assert numeric_difference(source, target) is None

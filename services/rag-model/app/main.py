@@ -5,6 +5,7 @@ from threading import Lock
 import os
 from pathlib import Path
 
+import torch
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
@@ -15,6 +16,13 @@ MODEL_REVISION = "unresolved"
 MAX_TEXTS = int(os.getenv("RAG_MODEL_MAX_TEXTS", "32"))
 MAX_TEXT_CHARS = int(os.getenv("RAG_MODEL_MAX_TEXT_CHARS", "50000"))
 RERANK_BATCH_SIZE = int(os.getenv("RAG_RERANK_BATCH_SIZE", "4"))
+# Torch defaults to one intra-op thread per CPU, so a single rerank can occupy
+# every core and starve Milvus, the worker and the Ollama process. Keep the
+# inference pool small and explicitly sized; the container CPU quota is aligned
+# with this value in docker-compose.yml.
+MODEL_THREADS = max(1, int(os.getenv("RAG_MODEL_THREADS", "4")))
+torch.set_num_threads(MODEL_THREADS)
+torch.set_num_interop_threads(1)
 model_state = {"embedder": None, "reranker": None, "ready": False, "error": ""}
 model_lock = Lock()
 

@@ -83,6 +83,41 @@ def test_search_rag_reranks_fused_candidates_and_returns_top_one(monkeypatch):
         assert stage in metric["timings"]
 
 
+def test_rerank_inputs_are_capped_before_cross_encoder(monkeypatch):
+    candidates = [hit("a", "制动系统" * 400), hit("b", "警告灯" * 400)]
+    seen = {}
+
+    class Models:
+        def embed(self, _texts):
+            return [EmbeddingPair([0.1] * 1024, {10: 0.5})]
+
+        def rerank(self, query, documents):
+            seen["query"] = query
+            seen["documents"] = documents
+            return [0.9, 0.1]
+
+    class Store:
+        def search(self, *_args, **_kwargs):
+            return candidates, []
+
+        def get(self, _identifier):
+            return {"content": "parent"}
+
+    monkeypatch.setattr(rag_retrieval.settings, "rag_dense_top_k", 10)
+    monkeypatch.setattr(rag_retrieval.settings, "rag_sparse_top_k", 10)
+    monkeypatch.setattr(rag_retrieval.settings, "rag_fusion_top_k", 10)
+    monkeypatch.setattr(rag_retrieval.settings, "rag_rerank_top_k", 2)
+    monkeypatch.setattr(rag_retrieval.settings, "rag_rerank_query_chars", 40)
+    monkeypatch.setattr(rag_retrieval.settings, "rag_rerank_doc_chars", 60)
+    monkeypatch.setattr(rag_retrieval.settings, "rag_min_reranker_score", 0.85)
+
+    query = "制动系统警告灯 " * 100
+    search_rag(query, "org", model_client=Models(), store=Store())
+
+    assert seen["query"] == query[:40]
+    assert [len(document) for document in seen["documents"]] == [60, 60]
+
+
 def test_reranks_fourth_coarse_candidate_for_precise_page_match(monkeypatch):
     candidates = [hit("candidate-1", "General seatbelt warning"),
                   hit("candidate-2", "Airbag seatbelt reminder"),

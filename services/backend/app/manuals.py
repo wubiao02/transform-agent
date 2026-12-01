@@ -248,7 +248,13 @@ def tasks(user: User = Depends(current_user), db: Session = Depends(get_db)):
 
 @router.get("/tasks/{task_id}")
 def task_details(task_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return task_dict(task_for(db, task_id, user), details=True)
+    value = task_dict(task_for(db, task_id, user), details=True)
+    sample = db.scalar(select(Job).where(Job.organization_id == user.organization_id,
+                                         Job.kind == "semantic_sampling",
+                                         Job.idempotency_key == f"semantic-sample:{task_id}"))
+    value["semantic_sampling"] = ({"status": sample.status, "result": sample.result or {}}
+                                  if sample else None)
+    return value
 
 
 @router.post("/tasks/{task_id}/start")

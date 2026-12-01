@@ -382,6 +382,8 @@ def render_translation(source: Path, destination: Path, pages: list, options: di
                                        "source": block["source"], "machine": block["text"], "human": ""})
                         continue
                 font_size = block["font_size"]
+                short_label = len(block["source"].strip()) <= 20 and "\n" not in block["source"]
+                dense_paragraph = len(block["source"].strip()) >= 40 and bounds.height <= font_size * 1.8
                 line_height = 1.0 if options.get("lineHeight") else 1.05
                 align = "left"
                 if not ocr_only:
@@ -389,19 +391,23 @@ def render_translation(source: Path, destination: Path, pages: list, options: di
                     bounds.x1 = max(bounds.x1, page.rect.x1 - min(24, max(12, bounds.x0)))
                     for other in obstacles:
                         if other.y0 < original_bounds.y1 and other.y1 > original_bounds.y0 and other.x0 >= original_bounds.x1 - .1:
-                            bounds.x1 = min(bounds.x1, max(original_bounds.x1, other.x0 - 6))
+                            bounds.x1 = min(bounds.x1, max(original_bounds.x1, other.x0 - 8))
                     if original_bounds.x0 > page.rect.width * .65 and original_bounds.x1 > page.rect.width * .85:
                         align = "right"
                         bounds.x1 = original_bounds.x1
                         bounds.x0 = 24
                         for other in obstacles:
                             if other.y0 < original_bounds.y1 and other.y1 > original_bounds.y0 and other.x1 <= original_bounds.x0 + .1:
-                                bounds.x0 = max(bounds.x0, min(original_bounds.x0, other.x1 + 6))
-                    bounds.y1 = max(bounds.y1, min(page.rect.y1 - 8, bounds.y1 + (8 if options.get("textBox") else 4)))
+                                bounds.x0 = max(bounds.x0, min(original_bounds.x0, other.x1 + 8))
+                    growth = 48 if dense_paragraph else 24 if short_label else (8 if options.get("textBox") else 4)
+                    bounds.y1 = max(bounds.y1, min(page.rect.y1 - 8, bounds.y1 + growth))
                     for other in obstacles:
                         if other.x0 < bounds.x1 and other.x1 > bounds.x0 and other.y0 >= original_bounds.y1 - .1:
                             bounds.y1 = min(bounds.y1, max(original_bounds.y1, other.y0 - 1))
-                min_size = min(font_size, 5 if options.get("font") else 6)
+                min_size = _minimum_font_size(block["source"], font_size, options)
+                if dense_paragraph:
+                    # A paragraph sitting in a one-line box needs more shrink than a body line.
+                    min_size = min(min_size, 5)
                 css = 'body { margin: 0; padding: 0; } div { margin: 0; padding: 0; overflow-wrap: anywhere; }'
                 color = block.get("color", "#000000")
                 weight = "bold" if block.get("bold") else "normal"
@@ -424,20 +430,51 @@ def render_translation(source: Path, destination: Path, pages: list, options: di
                     # Keep the entry within its original row even when the
                     # translated title needs a smaller font.
                     bounds.y1 = original_bounds.y1 + 2
-                markup = f'<div style="font-family:sans-serif;font-size:{font_size}pt;line-height:{line_height};color:{color};font-weight:{weight};text-align:{align}">{html.escape(display_text).replace(chr(10), "<br>")}</div>'
+                def _markup(size, line):
+                    return (f'<div style="font-family:sans-serif;font-size:{size}pt;line-height:{line};'
+                            f'color:{color};font-weight:{weight};text-align:{align}">'
+                            f'{html.escape(display_text).replace(chr(10), "<br>")}</div>')
                 text_rotation = block.get("rotation", 0)
+                markup = _markup(font_size, line_height)
+                fit_size = font_size
                 # Measure on a scratch page before removing any original content.
                 with pdf.open() as scratch:
                     test = scratch.new_page(width=page.rect.width, height=page.rect.height)
-                    spare, scale = test.insert_htmlbox(bounds, markup, css=css, rotate=text_rotation, scale_low=min_size / font_size)
+                    spare, scale = test.insert_htmlbox(bounds, markup, css=css, rotate=text_rotation,
+                                                       scale_low=min_size / font_size)
+                    fit_size = font_size * scale
+                    # 1) shrink font, then tighten line spacing.
+                    if spare < 0:
+                        for size in (min_size, max(2.0, min_size - 0.5), 2.0):
+                            if size >= font_size:
+                                continue
+                            for line in (line_height, 0.92, 0.85):
+                                candidate = _markup(size, line)
+                                spare, scale = test.insert_htmlbox(bounds, candidate, css=css,
+                                                                   rotate=text_rotation, scale_low=1.0)
+                                if spare >= 0:
+                                    markup, fit_size = candidate, size * scale
+                                    break
+                            if spare >= 0:
+                                break
+                    # 2) font size has no lower bound: keep shrinking until the whole
+                    # translation fits. Never keep the source, never truncate it.
+                    if spare < 0:
+                        markup = _markup(font_size, line_height)
+                        for scale_low in (0.5, 0.35, 0.25, 0.18, 0.12, 0.08, 0.05, 0.03,
+                                          0.02, 0.01, 0.005, 0.002, 0.001, 0.0005):
+                            spare, scale = test.insert_htmlbox(bounds, markup, css=css,
+                                                               rotate=text_rotation, scale_low=scale_low)
+                            if spare >= 0:
+                                fit_size = font_size * scale
+                                break
                 if spare < 0:
-                    issues.append({"id": f"layout-{record['page']}-{index}", "page": record["page"],
-                                   "type": "图片文字" if ocr_only else "版式", "severity": "一般",
-                                   "title": "图片译文超出遮盖区域" if ocr_only else "译文超出原文本框",
-                                   "explanation": "译文无法在安全遮盖区域内放下，原图文字保留；完整译文可在段落视图查看。"
-                                   if ocr_only else "最小字号和页面边界内仍无法容纳译文，此框保留原文。完整译文可在段落视图查看。",
+                    raise RuntimeError("PDF 译文写入失败，未发布不完整的文档")
+                if fit_size < 3:
+                    issues.append({"id": f"layout-small-{record['page']}-{index}", "page": record["page"],
+                                   "type": "版式", "severity": "待复核", "title": "译文按极小字号回填",
+                                   "explanation": f"原框放不下译文，已缩小到约 {fit_size:.2f}pt 回填；未保留原文、未截断，请人工确认可读性。",
                                    "source": block["source"], "machine": block["text"], "human": ""})
-                    continue
                 # Redact only source lines: the union may contain unrelated text.
                 if ocr_only:
                     page.add_redact_annot(bounds, fill=background, cross_out=False)
@@ -449,7 +486,7 @@ def render_translation(source: Path, destination: Path, pages: list, options: di
             if fitted:
                 page.apply_redactions(images=2 if image_redactions else 0, graphics=0)
                 for bounds, markup, scale, text_rotation, css in fitted:
-                    spare, _ = page.insert_htmlbox(bounds, markup, css=css, rotate=text_rotation, scale_low=max(0.01, scale - 0.001))
+                    spare, _ = page.insert_htmlbox(bounds, markup, css=css, rotate=text_rotation, scale_low=0.0001)
                     if spare < 0:
                         raise RuntimeError("PDF 译文写入失败，未发布不完整的文档")
             page.set_rotation(rotation)
@@ -488,6 +525,18 @@ def page_image(path: Path, number: int):
             raise ValueError("页码超出范围")
         page = document.load_page(number - 1)
         return page.get_pixmap(matrix=pdf.Matrix(1.3, 1.3), alpha=False).tobytes("png")
+
+
+def _minimum_font_size(source, font_size, options):
+    """Never leave a translated label in the source language merely because it is long.
+
+    Short labels and dense paragraphs may shrink further than body text; the last
+    resort in ``render_translation`` goes even lower before keeping the source.
+    """
+    short = len((source or "").strip()) <= 20 and "\n" not in (source or "")
+    dense = len((source or "").strip()) >= 40
+    floor = 3.0 if short else 4.0 if dense else (5 if options.get("font") else 6)
+    return min(font_size, floor)
 
 
 def _uniform_background(page, bounds):

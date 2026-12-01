@@ -79,7 +79,7 @@ def test_replace_chinese_preserves_images_drawings_columns_and_rotation(tmp_path
                 assert block[0] >= 0 and block[1] >= 0 and block[2] <= 420 and block[3] <= 595
 
 
-def test_impossible_fit_is_reported_without_removing_source(tmp_path):
+def test_impossible_fit_removes_source_and_records_issue(tmp_path):
     source, output = tmp_path / "small.pdf", tmp_path / "translated.pdf"
     with pdf.open() as doc:
         page = doc.new_page(width=100, height=100)
@@ -88,9 +88,12 @@ def test_impossible_fit_is_reported_without_removing_source(tmp_path):
     block = page_blocks(source, 0)[0]
     block["text"] = "Long translation " * 2000
     issues = render_translation(source, output, [{"page": 1, "blocks": [block]}])
-    assert len(issues) == 1 and issues[0]["machine"] == block["text"]
+    assert issues and issues[0]["machine"] == block["text"]
+    assert issues[0]["title"] == "译文按极小字号回填"
     with pdf.open(output) as doc:
-        assert "Original" in doc[0].get_text()
+        text = doc[0].get_text()
+    assert "Original" not in text
+    assert "Long translation" in text
 
 
 def test_expanded_translation_keeps_a_readable_gap_between_columns(tmp_path):
@@ -166,3 +169,49 @@ def test_toc_generated_leaders_cannot_wrap_or_change_page_numbers(tmp_path):
         text = doc[0].get_text()
         assert '169' in text and '170' in text and '999' not in text
         assert lines[0]['bbox'][3] < lines[1]['bbox'][1]
+
+
+def test_short_labels_may_shrink_below_body_text_floor():
+    from app.modules.manual_pdf import _minimum_font_size
+    assert _minimum_font_size("标识", 10, {}) == 3.0
+    assert _minimum_font_size("长" * 40, 10, {}) == 4.0  # dense paragraph keeps more shrink room
+    assert _minimum_font_size("这是一段普通正文内容用于测试字号下限的行为", 10, {}) == 6
+    assert _minimum_font_size("这是一段普通正文内容用于测试字号下限的行为", 10, {"font": True}) == 5
+
+
+def test_short_label_blocked_by_diagram_is_still_translated(tmp_path):
+    from app.modules.manual_pdf import page_blocks, render_translation
+    source, output = tmp_path / "label.pdf", tmp_path / "label-out.pdf"
+    with pdf.open() as doc:
+        page = doc.new_page(width=420, height=595)
+        page.insert_text((40, 60), "标识", fontname="china-s", fontsize=10)
+        # A diagram right next to the label blocks horizontal expansion.
+        page.draw_rect(pdf.Rect(60, 45, 300, 80), color=None, fill=(0.9, 0.9, 0.9))
+        doc.save(source)
+    blocks = page_blocks(source, 0)
+    label = next(block for block in blocks if "标识" in block["source"])
+    label["text"] = "Индикатор"
+    issues = render_translation(source, output, [{"page": 1, "blocks": [label]}])
+    with pdf.open(output) as doc:
+        text = doc[0].get_text()
+    assert "Индикатор" in text and "标识" not in text
+    assert not any(issue["title"] == "译文超出原文本框" for issue in issues)
+
+
+def test_label_too_long_for_box_shrinks_until_translated(tmp_path):
+    from app.modules.manual_pdf import page_blocks, render_translation
+    source, output = tmp_path / "note.pdf", tmp_path / "note-out.pdf"
+    with pdf.open() as doc:
+        page = doc.new_page(width=420, height=595)
+        page.insert_text((40, 60), "标识", fontname="china-s", fontsize=10)
+        page.draw_rect(pdf.Rect(60, 45, 300, 80), color=None, fill=(0.9, 0.9, 0.9))
+        doc.save(source)
+    blocks = page_blocks(source, 0)
+    label = next(block for block in blocks if "标识" in block["source"])
+    label["text"] = "Перевод " * 60
+    issues = render_translation(source, output, [{"page": 1, "blocks": [label]}])
+    with pdf.open(output) as doc:
+        text = doc[0].get_text()
+    assert "标识" not in text
+    assert "Перевод" in text
+    assert any(issue["title"] == "译文按极小字号回填" for issue in issues)

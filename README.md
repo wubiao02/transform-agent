@@ -2,6 +2,12 @@
 
 翻译质量问题统一记录在 [transform_checklist](transform_checklist.md)，每项采用“问题 + 一个直观示例”的简短格式。后续翻译与质量修复按该清单核对；项目协作约定见 [AGENTS.md](AGENTS.md)。任务核对报告保存到 `output/checks/<任务ID>.md`。清单不会直接被 Worker 读取，自动规避需要落实到代码、提示词及回归测试。
 
+## 质量清单、优化项与 RAG 的作用
+
+- [transform_checklist.md](transform_checklist.md)：翻译质量规则与反例，用于人工复核并反哺提示词、校验和测试；Worker 不会自动读取。
+- [待优化事项.md](待优化事项.md)：机制、性能、可靠性和体验问题的排期池，按 P0/P1/P2 管理，逐项写验收标准。
+- RAG：知识文档解析切块后写入 Milvus；翻译时按产品、版本、市场、目标语言过滤，混合召回并精排，分数 ≥0.85 才取 top1 注入提示词，只用于术语和语境、不复制参考，引用可追溯。参考译文不参与生成，只用于翻后评估。
+
 后端已实现 FastAPI 入口、登录与会话、项目、文本及段落翻译、译文版本与批准、翻译记忆、术语库、知识文档上传检索、文档导入及双语 TXT 导出。Docker Compose 启动 PostgreSQL 16、Redis 7、Milvus 及本地 BGE-M3/reranker 服务；PostgreSQL 保存业务数据，Milvus 保存 RAG 向量索引。
 
 前端提供 PDF 上传、源语言选择、多目标语言任务、原文/译文对照及译文下载。PDF 翻译由独立 Worker 使用数据库持久化队列执行，逐页保存进度；Redis 作为基础服务保留，PDF 任务队列不依赖 Redis。

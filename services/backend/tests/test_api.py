@@ -693,12 +693,6 @@ def test_numeric_differences_do_not_stop_pdf_and_survive_layout_adjustment(clien
     login(client)
     monkeypatch.setattr(worker.settings, 'model_provider', 'ollama')
     sources = ['长按2秒', '短按此键2次']
-    def pending(source, text, *args, **kwargs):
-        return text, {'version': 1, 'status': 'pending', 'original': text,
-                      'attempts': [{'attempt': 1, 'candidate': 'Hold for 3 seconds.'},
-                                   {'attempt': 2, 'candidate': 'Hold for 3 seconds.'}],
-                      'reason': '数值仍不一致'}
-    monkeypatch.setattr(worker, 'repair_numeric_translation', pending)
     monkeypatch.setattr(worker.manual_pdf, 'page_blocks', lambda path, index: [
         {'source': sources[index], 'bbox': [10, 10, 500, 100], 'font_size': 12}])
     monkeypatch.setattr(worker, 'translate_batch', lambda batch, *a, **k: [
@@ -711,9 +705,11 @@ def test_numeric_differences_do_not_stop_pdf_and_survive_layout_adjustment(clien
     assert result['state'] == 'completed' and result['completed_pages'] == 2
     assert result['layout'] == 'warning' and result['layout_issue_count'] == 1
     assert [issue['type'] for issue in result['layout_issues']] == ['数字单位']
-    assert result['layout_issues'][0]['retry_count'] == 2
+    assert result['layout_issues'][0]['retry_count'] == 0
     assert result['layout_issues'][0]['source'] == '长按2秒'
     assert result['layout_issues'][0]['machine'] == 'Hold for 3 seconds.'
+    assert {issue['type'] for issue in result['quality_issues']} == {'数字单位'}
+    assert all(issue['status'] == 'pending' for issue in result['quality_issues'])
     adjusted = client.post(f"/api/manuals/tasks/{task['id']}/layout", json={'font': True}).json()
     assert adjusted['layout_issues'] == result['layout_issues']
     assert adjusted['pages_data'] == result['pages_data']
@@ -962,7 +958,7 @@ def test_pdf_output_failure_exposes_page_source_translation_and_reason(client, m
     assert issue['explanation'] == '多字原文被缩短为单个字符'
 
 
-def test_pdf_numeric_repair_publishes_verified_text_and_hides_resolved_records(client, monkeypatch):
+def test_pdf_numeric_mismatch_is_reported_without_inline_repair(client, monkeypatch):
     from app import worker
     from app.modules import numeric_repair
     from app.models import Job
@@ -973,25 +969,22 @@ def test_pdf_numeric_repair_publishes_verified_text_and_hides_resolved_records(c
         {'source': '长按2秒', 'bbox': [10, 10, 500, 100], 'font_size': 12}])
     monkeypatch.setattr(worker, 'translate_batch', lambda batch, *a, **k: ['Hold for 3 seconds.'] * len(batch))
     calls = []
-    def review(messages, schema):
-        calls.append(1)
-        return {'translation': 'Hold for 2 seconds.', 'reason': 'Fixed number'} if 'translation' in schema['properties'] else {'faithful': True, 'reason': 'All content preserved'}
-    monkeypatch.setattr(numeric_repair, 'review_json', review)
+    monkeypatch.setattr(numeric_repair, 'review_json', lambda *args, **kwargs: calls.append(1))
     asset = client.post('/api/manuals/uploads', files={'file': ('repaired.pdf', b'%PDF-test')}).json()
     task = client.post('/api/manuals/tasks', json={'asset_id': asset['id'], 'source_language': 'zh',
                        'languages': ['英语'], 'request_id': 'numeric-repaired'}).json()[0]
     assert worker.run_once()
     result = client.get(f"/api/manuals/tasks/{task['id']}").json()
-    assert result['state'] == 'completed' and result['layout_issue_count'] == 0
-    assert result['quality_issues'] == []
-    assert len(calls) == 2  # One edit and one review; repeated source reuses the verified result.
-    assert all(page['blocks'][0]['text'] == 'Hold for 2 seconds.' for page in result['pages_data'])
+    assert result['state'] == 'completed' and result['layout'] == 'warning'
+    assert any(issue['type'] == '数字单位' for issue in result['layout_issues'])
+    assert calls == []  # Phase 1 never repairs during first translation.
+    assert all(page['blocks'][0]['text'] == 'Hold for 3 seconds.' for page in result['pages_data'])
+    issue = next(item for item in result['quality_issues'] if item['type'] == '数字单位')
+    assert issue['status'] == 'pending' and issue['machine'] == 'Hold for 3 seconds.'
     with SessionLocal() as db:
-        audit = db.get(Job, task['id']).result['pages'][0]['blocks'][0]['numeric_review']
-        assert audit['status'] == 'resolved' and len(audit['attempts']) == 1
-        assert audit['original'] == 'Hold for 3 seconds.'
+        assert 'numeric_review' not in db.get(Job, task['id']).result['pages'][0]['blocks'][0]
     adjusted = client.post(f"/api/manuals/tasks/{task['id']}/layout", json={'font': True}).json()
-    assert adjusted['layout_issue_count'] == 0 and adjusted['pages_data'] == result['pages_data']
+    assert adjusted['layout_issue_count'] >= 1 and adjusted['pages_data'] == result['pages_data']
 
 
 def test_historical_equivalent_quantity_notice_is_hidden_in_list_and_details(client, monkeypatch):
@@ -1591,3 +1584,27 @@ def test_reference_upload_infers_metadata_without_form(client, tmp_path):
     assert asset["language"] == "西班牙语"
     assert asset["version"] == "未标注"
     assert asset["original_id"] == ""
+
+
+def test_semantic_sampling_is_a_separate_job_that_never_blocks_download(client, monkeypatch):
+    from sqlalchemy import select
+    from app import worker
+    from app.models import Job
+    pdf_fakes(monkeypatch)
+    login(client)
+    asset = client.post('/api/manuals/uploads', files={'file': ('sample.pdf', b'%PDF-test')}).json()
+    task = client.post('/api/manuals/tasks', json={'asset_id': asset['id'], 'source_language': 'zh',
+                       'languages': ['英语'], 'request_id': 'semantic-sample'}).json()[0]
+    assert worker.run_once()
+    result = client.get(f"/api/manuals/tasks/{task['id']}").json()
+    assert result['state'] == 'completed'
+    with SessionLocal() as db:
+        sample = db.scalar(select(Job).where(Job.kind == 'semantic_sampling',
+                                             Job.idempotency_key == f"semantic-sample:{task['id']}"))
+        assert sample is not None and sample.status == 'queued'
+    # The finished PDF is downloadable while semantic sampling is still queued.
+    assert client.get(f"/api/manuals/tasks/{task['id']}/download").status_code == 200
+    assert worker.run_once()  # demo provider: the read-only job is skipped without touching pages
+    after = client.get(f"/api/manuals/tasks/{task['id']}").json()
+    assert after['state'] == 'completed' and after['pages_data'] == result['pages_data']
+    assert after['semantic_sampling']['status'] == 'succeeded'
