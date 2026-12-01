@@ -445,6 +445,9 @@ def test_partial_pdf_exports_full_document_and_limits_reference_comparison(clien
     uploaded = client.post(f"/api/manuals/tasks/{task_id}/reference", files={"file": ("reference.pdf", reference)}).json()
     report = evaluate(client, task_id, uploaded["id"])
     assert report["similarity"] == 100
+    library = client.get("/api/manuals/references").json()
+    assert uploaded["kind"] == "comparison"
+    assert any(item["id"] == uploaded["id"] and item["kind"] == "comparison" for item in library)
 
 
 def test_pdf_access_and_lease_isolation(client, monkeypatch):
@@ -1591,3 +1594,6 @@ def test_reference_upload_infers_metadata_without_form(client, tmp_path):
     assert asset["language"] == "西班牙语"
     assert asset["version"] == "未标注"
     assert asset["original_id"] == ""
+    assert asset["kind"] == "reference"
+    listed = client.get("/api/manuals/references").json()
+    assert any(item["id"] == asset["id"] and item["kind"] == "reference" for item in listed)
