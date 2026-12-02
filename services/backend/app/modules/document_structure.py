@@ -145,10 +145,19 @@ def _joinable(previous, block, barriers):
         return False
     if previous.get('rotation', 0) or block.get('rotation', 0):
         return False
-    if not (0 <= b[0] - a[0] < block['font_size'] * 1.6 and b[0] < a[2]
-            and 0 <= b[1] - a[3] <= block['font_size'] * .7
-            and abs(previous['font_size'] - block['font_size']) < .5
-            and previous.get('bold') == block.get('bold') and previous.get('color') == block.get('color')):
+    same_cell = (previous.get('table') and previous['role'] == 'table_cell'
+                 and block['role'] == 'table_cell')
+    if same_cell:
+        # Indented continuation lines inside one cell must stay one unit; the
+        # cell rectangle, not the line x-offset, defines the text area. Icons
+        # and grid lines inside the cell are not barriers between its lines.
+        return (b[1] >= a[3] - 1 and b[1] - a[3] <= block['font_size'] * 1.2
+                and b[0] < a[2] + block['font_size'] * 2)
+    if not (-max(.5, block['font_size'] * .1) <= b[0] - a[0] < block['font_size'] * 1.6
+              and b[0] < a[2]
+              and 0 <= b[1] - a[3] <= block['font_size'] * .7
+              and abs(previous['font_size'] - block['font_size']) < .5
+              and previous.get('bold') == block.get('bold') and previous.get('color') == block.get('color')):
         return False
     # Do not enlarge a translation box across another source line or artwork.
     gap = [min(a[0], b[0]), a[3], max(a[2], b[2]), b[1]]
