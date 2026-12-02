@@ -2,6 +2,7 @@
 import html
 import difflib
 import importlib
+import logging
 import re
 import tempfile
 from statistics import median
@@ -10,6 +11,8 @@ from uuid import uuid4
 
 from ..config import settings
 from .alibaba_ocr import ocr_lines as _ocr_lines, table_structures as _table_structures
+
+logger = logging.getLogger(__name__)
 
 
 def pdf_module():
@@ -234,6 +237,32 @@ def _associate_figure_captions(originals, image_infos, page_number):
         }
 
 
+def _docmind_required(originals, images, page_rect):
+    """DocMind only resolves regions the native text layer cannot cover.
+
+    Scanned pages (no native text) always need it. A large image needs it only
+    when the text layer has no text inside that image, so logos, icons and
+    figures whose labels are already native text never trigger a billed call.
+    """
+    if not originals:
+        return True
+    pdf = pdf_module()
+    page_area = page_rect.get_area()
+    for info in images:
+        rect = pdf.Rect(info["bbox"]) & page_rect
+        if rect.is_empty or rect.get_area() < page_area * .10:
+            continue
+        if not any(_native_text_inside(original, rect, pdf) for original in originals):
+            return True
+    return False
+
+
+def _native_text_inside(original, rect, pdf):
+    block = pdf.Rect(original["bbox"])
+    inter = block & rect
+    return not inter.is_empty and inter.get_area() >= block.get_area() * .2
+
+
 def page_blocks(path: Path, page_index: int, margins=None):
     """Return translation units with lossless line provenance and PDF positions."""
     from .document_structure import build_units, margin_key
@@ -249,8 +278,10 @@ def page_blocks(path: Path, page_index: int, margins=None):
                 for row_index, row in enumerate(table.rows):
                     for column_index, cell in enumerate(row.cells):
                         if cell is not None:
-                            cells.append((pdf.Rect(cell), {'id': f'p{page_index + 1}-t{table_index}',
-                                          'row': row_index, 'column': column_index}))
+                            bounds = pdf.Rect(cell)
+                            cells.append((bounds, {'id': f'p{page_index + 1}-t{table_index}',
+                                          'row': row_index, 'column': column_index,
+                                          'bbox': list(bounds)}))
         except (ValueError, RuntimeError) as exc:
             table_notes.append('表格结构识别失败，按原文位置保留并待复核：' + str(exc)[:160])
         originals = []
@@ -284,20 +315,31 @@ def page_blocks(path: Path, page_index: int, margins=None):
                     original['margin_role'] = margin_role
                 originals.append(original)
         images = page.get_image_info()
-        if images:
+        need_ocr_text = bool(images) and _docmind_required(originals, images, page.rect)
+        need_table_structure = not cells and _aligned_multicolumn_candidate(originals)
+        logger.info("DocMind decision page=%s ocr_text=%s table_structure=%s images=%s "
+                    "native_blocks=%s", page_index + 1, need_ocr_text, need_table_structure,
+                    len(images), len(originals))
+        if need_ocr_text:
             _merge_ocr_lines(originals, _ocr_lines(path, page_index, page_index + 1, page.rect), pdf)
-        if images or (not cells and _aligned_multicolumn_candidate(originals)):
+        if need_ocr_text or need_table_structure:
             try:
                 structures = _table_structures(path, page_index, page_index + 1, page.rect)
                 _associate_docmind_tables(originals, structures)
             except RuntimeError:
-                if not images:
+                if not need_ocr_text:
                     table_notes.append("阿里云表格结构识别失败，当前页面未补充表格行列上下文")
         for original in originals:
             bounds = pdf.Rect(original['bbox'])
-            matches = [metadata for cell, metadata in cells if cell.contains((bounds.tl + bounds.br) / 2)]
+            center = (bounds.tl + bounds.br) / 2
+            matches = [metadata for cell, metadata in cells if cell.contains(center)]
             if len(matches) == 1:
                 original['table'] = matches[0]
+            if original.get('ocr_only') and any(cell.contains(center) for cell, _ in cells):
+                # Icon glyphs inside table cells stay in the image; translating
+                # them would draw 2pt text over the warning light.
+                original['disposition'] = 'preserve'
+                original['table_icon_text'] = True
         _associate_figure_captions(originals, images, page_index + 1)
         barriers = [list(info['bbox']) for info in images]
         barriers.extend(list(drawing['rect']) for drawing in page.get_drawings())
@@ -344,6 +386,168 @@ def extract_text(path: Path, page_limit: int | None = None):
         return "\n\n".join(document.load_page(i).get_text() for i in range(count))
 
 
+def _text_area(blocks, page_rect):
+    x0 = [block["bbox"][0] for block in blocks
+          if block.get("margin_role") not in ("header", "footer", "page_number")]
+    x1 = [block["bbox"][2] for block in blocks
+          if block.get("margin_role") not in ("header", "footer", "page_number")]
+    if not x0 or not x1:
+        return page_rect.x0 + 24, page_rect.x1 - 24
+    return min(x0), max(x1)
+
+
+def _unobstructed_full_width(bounds, band, obstacles, text_area):
+    """Allow full width only when the other column is empty at this y-range."""
+    if not band:
+        return None
+    left, right = text_area
+    for other in obstacles:
+        if other.x1 <= left or other.x0 >= right:
+            continue
+        if other.y0 >= bounds.y1 or other.y1 <= bounds.y0:
+            continue
+        if other.x1 <= band[1] + 6 or other.x0 >= band[0] - 6:
+            continue
+        return None
+    return left, right
+
+
+def _column_bands(blocks, page_rect):
+    """Return the left/right column x-ranges when the page is clearly two-column."""
+    spans = []
+    for block in blocks:
+        if block.get("margin_role") in ("header", "footer", "page_number"):
+            continue
+        if block.get("disposition") == "preserve" or block.get("table"):
+            continue
+        x0, _, x1, _ = block["bbox"]
+        if x1 - x0 >= 4:
+            spans.append((x0, x1))
+    if len(spans) < 6:
+        return None
+    spans.sort()
+    merged = [list(spans[0])]
+    for x0, x1 in spans[1:]:
+        if x0 <= merged[-1][1] + 4:
+            merged[-1][1] = max(merged[-1][1], x1)
+        else:
+            merged.append([x0, x1])
+    if len(merged) < 2:
+        return None
+    split_index = max(range(1, len(merged)), key=lambda i: merged[i][0] - merged[i - 1][1])
+    gap = merged[split_index][0] - merged[split_index - 1][1]
+    if gap < page_rect.width * .06:
+        return None
+    split = (merged[split_index - 1][1] + merged[split_index][0]) / 2
+    if not page_rect.width * .3 <= split <= page_rect.width * .7:
+        return None
+    left = [span for span in spans if (span[0] + span[1]) / 2 < split]
+    right = [span for span in spans if (span[0] + span[1]) / 2 >= split]
+    if len(left) < 3 or len(right) < 3:
+        return None
+    if merged[split_index - 1][1] - merged[0][0] < page_rect.width * .2:
+        return None
+    if merged[-1][1] - merged[split_index][0] < page_rect.width * .2:
+        return None
+    return ((merged[0][0], split - 4), (split + 4, merged[-1][1]))
+
+
+def _column_band(bounds, bands):
+    if not bands:
+        return None
+    center = (bounds.x0 + bounds.x1) / 2
+    for band in bands:
+        if band[0] <= center <= band[1]:
+            return band
+    return None
+
+
+def _next_obstacle_y(rect, obstacles, page_bottom):
+    bottom = page_bottom
+    for other in obstacles:
+        if other.x0 < rect.x1 and other.x1 > rect.x0 and other.y0 >= rect.y1 - .1:
+            bottom = min(bottom, other.y0 - 2)
+    return bottom
+
+
+def _free_band_rects(rect, obstacles, page_rect):
+    """Full-width empty bands below a block, used only when its column is full."""
+    text_left = min((other.x0 for other in obstacles), default=page_rect.x0 + 24)
+    text_right = max((other.x1 for other in obstacles), default=page_rect.x1 - 24)
+    intervals = sorted((other.y0, other.y1) for other in obstacles
+                       if other.x1 > text_left and other.x0 < text_right and other.y1 > rect.y1)
+    cursor = rect.y1 + 4
+    bands = []
+    for y0, y1 in intervals:
+        if y1 <= cursor:
+            continue
+        if y0 - cursor >= rect.height:
+            bands.append(rect.__class__(text_left, cursor, text_right, y0 - 2))
+        cursor = max(cursor, y1)
+    if page_rect.y1 - 8 - cursor >= rect.height:
+        bands.append(rect.__class__(text_left, cursor, text_right, page_rect.y1 - 8))
+    return bands
+
+
+_TEXT_CSS = ('body { margin: 0; padding: 0; } '
+             'div { margin: 0; padding: 0; overflow-wrap: anywhere; }')
+
+
+def _cell_text_box(table, images, pdf):
+    """Cell rectangle, starting right of the warning-light icon when present."""
+    rect = pdf.Rect(table["bbox"])
+    left = rect.x0 + 2
+    for info in images:
+        icon = pdf.Rect(info["bbox"]) & rect
+        if icon.is_empty or icon.width > rect.width * .5:
+            continue
+        left = max(left, icon.x1 + 2)
+    return pdf.Rect(left, rect.y0 + 2, rect.x1 - 2, rect.y1 - 2)
+
+
+def _cell_markup(cell, size):
+    text = html.escape(cell["text"]).replace("\n", "<br>")
+    color = cell.get("color", "#000000")
+    weight = "bold" if cell.get("bold") else "normal"
+    return (f'<div style="font-family:sans-serif;font-size:{size}pt;line-height:1.05;'
+            f'color:{color};font-weight:{weight};text-align:left">{text}</div>')
+
+
+def _cell_fits(test, cell, size, images, pdf):
+    box = _cell_text_box(cell["table"], images, pdf)
+    if box.is_empty:
+        return True
+    spare, _ = test.insert_htmlbox(box, _cell_markup(cell, size), css=_TEXT_CSS, scale_low=1.0)
+    return spare >= 0
+
+
+def _table_fonts(blocks, page, pdf):
+    """One font size per table: 0.5pt steps until every cell fits its rectangle."""
+    groups = {}
+    for block in blocks:
+        table = block.get("table") or {}
+        if not table.get("bbox") or block.get("ocr_only"):
+            continue
+        if block.get("text", "").strip() == block.get("source", "").strip():
+            continue
+        groups.setdefault(table["id"], []).append(block)
+    if not groups:
+        return {}
+    images = page.get_image_info()
+    result = {}
+    with pdf.open() as scratch:
+        test = scratch.new_page(width=page.rect.width, height=page.rect.height)
+        for table_id, cells in groups.items():
+            base = max(float(cell.get("font_size") or 10) for cell in cells)
+            size = base
+            while size >= 1.0:
+                if all(_cell_fits(test, cell, size, images, pdf) for cell in cells):
+                    break
+                size = round(size - .5, 2)
+            result[table_id] = max(1.0, size)
+    return result
+
+
 def render_translation(source: Path, destination: Path, pages: list, options: dict | None = None, heartbeat=None):
     pdf = pdf_module()
     options = options or {}
@@ -356,12 +560,17 @@ def render_translation(source: Path, destination: Path, pages: list, options: di
             rotation = page.rotation
             page.set_rotation(0)
             # OCR text lives in the image; normal PDF text remains a separate redaction path.
+            page_images = page.get_image_info()
             obstacles = [pdf.Rect(b["bbox"]) for b in record["blocks"]]
-            obstacles.extend(pdf.Rect(image["bbox"]) for image in page.get_image_info())
+            obstacles.extend(pdf.Rect(image["bbox"]) for image in page_images)
             obstacles.extend(drawing["rect"] for drawing in page.get_drawings())
             fitted = []
+            text_area = _text_area(record["blocks"], page.rect)
+            table_fonts = _table_fonts(record["blocks"], page, pdf)
             image_redactions = False
             for index, block in enumerate(record["blocks"]):
+                if block.get("disposition") == "preserve":
+                    continue
                 if block["text"].strip() == block["source"].strip():
                     continue
                 original_bounds = pdf.Rect(block["bbox"]) & page.rect
@@ -381,33 +590,45 @@ def render_translation(source: Path, destination: Path, pages: list, options: di
                                        "explanation": "为避免遮盖插图，原图文字已保留；请人工处理该处译文。",
                                        "source": block["source"], "machine": block["text"], "human": ""})
                         continue
-                font_size = block["font_size"]
+                table = block.get("table") or {}
+                table_font = table_fonts.get(table.get("id")) if table.get("bbox") else None
+                font_size = table_font or block["font_size"]
                 short_label = len(block["source"].strip()) <= 20 and "\n" not in block["source"]
                 dense_paragraph = len(block["source"].strip()) >= 40 and bounds.height <= font_size * 1.8
                 line_height = 1.0 if options.get("lineHeight") else 1.05
                 align = "left"
-                if not ocr_only:
-                    # Use adjacent whitespace before reducing type size; never move an image or another text box.
-                    bounds.x1 = max(bounds.x1, page.rect.x1 - min(24, max(12, bounds.x0)))
-                    for other in obstacles:
-                        if other.y0 < original_bounds.y1 and other.y1 > original_bounds.y0 and other.x0 >= original_bounds.x1 - .1:
-                            bounds.x1 = min(bounds.x1, max(original_bounds.x1, other.x0 - 8))
-                    if original_bounds.x0 > page.rect.width * .65 and original_bounds.x1 > page.rect.width * .85:
-                        align = "right"
-                        bounds.x1 = original_bounds.x1
-                        bounds.x0 = 24
+                if original_bounds.x0 > page.rect.width * .65 and original_bounds.x1 > page.rect.width * .85:
+                    align = "right"
+                if table_font:
+                    bounds = _cell_text_box(table, page_images, pdf)
+                elif not ocr_only:
+                    # Use the full column width and the space below the block before
+                    # shrinking; table cells expand only into their own padding.
+                    band = None if block.get("table") else _column_band(
+                        original_bounds, _column_bands(record["blocks"], page.rect))
+                    full_width = _unobstructed_full_width(original_bounds, band, obstacles, text_area) if band else None
+                    if full_width:
+                        bounds.x0, bounds.x1 = full_width
+                    elif band:
+                        if align == "right":
+                            bounds.x0 = band[0]
+                        else:
+                            bounds.x1 = band[1]
+                    else:
+                        bounds.x1 = max(bounds.x1, page.rect.x1 - min(24, max(12, bounds.x0)))
                         for other in obstacles:
-                            if other.y0 < original_bounds.y1 and other.y1 > original_bounds.y0 and other.x1 <= original_bounds.x0 + .1:
-                                bounds.x0 = max(bounds.x0, min(original_bounds.x0, other.x1 + 8))
-                    growth = 48 if dense_paragraph else 24 if short_label else (8 if options.get("textBox") else 4)
-                    bounds.y1 = max(bounds.y1, min(page.rect.y1 - 8, bounds.y1 + growth))
-                    for other in obstacles:
-                        if other.x0 < bounds.x1 and other.x1 > bounds.x0 and other.y0 >= original_bounds.y1 - .1:
-                            bounds.y1 = min(bounds.y1, max(original_bounds.y1, other.y0 - 1))
-                min_size = _minimum_font_size(block["source"], font_size, options)
-                if dense_paragraph:
-                    # A paragraph sitting in a one-line box needs more shrink than a body line.
-                    min_size = min(min_size, 5)
+                            if other.y0 < original_bounds.y1 and other.y1 > original_bounds.y0 and other.x0 >= original_bounds.x1 - .1:
+                                bounds.x1 = min(bounds.x1, max(original_bounds.x1, other.x0 - 8))
+                        if align == "right":
+                            bounds.x0 = 24
+                            for other in obstacles:
+                                if other.y0 < original_bounds.y1 and other.y1 > original_bounds.y0 and other.x1 <= original_bounds.x0 + .1:
+                                    bounds.x0 = max(bounds.x0, min(original_bounds.x0, other.x1 + 8))
+                if not ocr_only and not table_font:
+                    bounds.y1 = max(bounds.y1, _next_obstacle_y(
+                        bounds, obstacles + [item[0] for item in fitted], page.rect.y1 - 8))
+                readable_floor = max(2.0, font_size - 2)
+                min_size = readable_floor
                 css = 'body { margin: 0; padding: 0; } div { margin: 0; padding: 0; overflow-wrap: anywhere; }'
                 color = block.get("color", "#000000")
                 weight = "bold" if block.get("bold") else "normal"
@@ -443,21 +664,27 @@ def render_translation(source: Path, destination: Path, pages: list, options: di
                     spare, scale = test.insert_htmlbox(bounds, markup, css=css, rotate=text_rotation,
                                                        scale_low=min_size / font_size)
                     fit_size = font_size * scale
-                    # 1) shrink font, then tighten line spacing.
+                    # 1) shrink to the readable floor, then tighten line spacing.
                     if spare < 0:
-                        for size in (min_size, max(2.0, min_size - 0.5), 2.0):
-                            if size >= font_size:
-                                continue
-                            for line in (line_height, 0.92, 0.85):
-                                candidate = _markup(size, line)
-                                spare, scale = test.insert_htmlbox(bounds, candidate, css=css,
-                                                                   rotate=text_rotation, scale_low=1.0)
-                                if spare >= 0:
-                                    markup, fit_size = candidate, size * scale
-                                    break
+                        for line in (line_height, 0.92, 0.85):
+                            candidate = _markup(min_size, line)
+                            spare, scale = test.insert_htmlbox(bounds, candidate, css=css,
+                                                               rotate=text_rotation, scale_low=1.0)
                             if spare >= 0:
+                                markup, fit_size = candidate, min_size * scale
                                 break
-                    # 2) font size has no lower bound: keep shrinking until the whole
+                    # 2) the column is full: use a full-width blank band below,
+                    # never push other blocks down.
+                    if spare < 0 and not block.get("table") and not ocr_only:
+                        for band in _free_band_rects(bounds, obstacles + [item[0] for item in fitted],
+                                                     page.rect):
+                            candidate = _markup(min_size, line_height)
+                            spare, scale = test.insert_htmlbox(band, candidate, css=css,
+                                                               rotate=text_rotation, scale_low=1.0)
+                            if spare >= 0:
+                                bounds, markup, fit_size = band, candidate, min_size * scale
+                                break
+                    # 3) font size has no lower bound: keep shrinking until the whole
                     # translation fits. Never keep the source, never truncate it.
                     if spare < 0:
                         markup = _markup(font_size, line_height)
@@ -470,10 +697,17 @@ def render_translation(source: Path, destination: Path, pages: list, options: di
                                 break
                 if spare < 0:
                     raise RuntimeError("PDF 译文写入失败，未发布不完整的文档")
-                if fit_size < 3:
+                if table_font and fit_size < 7.5:
+                    issues.append({"id": f"table-small-{record['page']}-{index}", "page": record["page"],
+                                   "type": "版式", "severity": "待复核", "title": "表格字号低于可读下限",
+                                   "explanation": f"为让整表单元格放下译文，全表统一缩到约 {fit_size:.2f}pt；"
+                                                 "未改表格结构、未压图标，请人工确认可读性。",
+                                   "source": block["source"], "machine": block["text"], "human": ""})
+                elif fit_size < readable_floor - 1e-6:
                     issues.append({"id": f"layout-small-{record['page']}-{index}", "page": record["page"],
-                                   "type": "版式", "severity": "待复核", "title": "译文按极小字号回填",
-                                   "explanation": f"原框放不下译文，已缩小到约 {fit_size:.2f}pt 回填；未保留原文、未截断，请人工确认可读性。",
+                                   "type": "版式", "severity": "待复核", "title": "译文低于可读字号回填",
+                                   "explanation": f"本栏和页面空白都放不下译文，已缩小到约 {fit_size:.2f}pt"
+                                                 f"（可读下限 {readable_floor:.1f}pt）回填；未保留原文、未截断，请人工确认可读性。",
                                    "source": block["source"], "machine": block["text"], "human": ""})
                 # Redact only source lines: the union may contain unrelated text.
                 if ocr_only:

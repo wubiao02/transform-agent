@@ -89,7 +89,7 @@ def test_impossible_fit_removes_source_and_records_issue(tmp_path):
     block["text"] = "Long translation " * 2000
     issues = render_translation(source, output, [{"page": 1, "blocks": [block]}])
     assert issues and issues[0]["machine"] == block["text"]
-    assert issues[0]["title"] == "译文按极小字号回填"
+    assert issues[0]["title"] == "译文低于可读字号回填"
     with pdf.open(output) as doc:
         text = doc[0].get_text()
     assert "Original" not in text
@@ -214,4 +214,61 @@ def test_label_too_long_for_box_shrinks_until_translated(tmp_path):
         text = doc[0].get_text()
     assert "标识" not in text
     assert "Перевод" in text
-    assert any(issue["title"] == "译文按极小字号回填" for issue in issues)
+    assert any(issue["title"] == "译文低于可读字号回填" for issue in issues)
+
+
+def test_preserve_block_is_not_rendered(tmp_path):
+    source, output = tmp_path / "source.pdf", tmp_path / "output.pdf"
+    with pdf.open() as document:
+        page = document.new_page(width=420, height=595)
+        page.insert_text((40, 60), "原始标题", fontname="china-s", fontsize=12)
+        document.save(source)
+    blocks = page_blocks(source, 0)
+    blocks[0]["text"] = "Translated title"
+    blocks[0]["disposition"] = "preserve"
+    render_translation(source, output, [{"page": 1, "blocks": blocks}], {})
+    with pdf.open(output) as translated:
+        text = translated[0].get_text()
+    assert "Translated title" not in text
+    assert "原始标题" in text
+
+
+def test_same_cell_continuation_lines_join_with_indent(tmp_path):
+    from app.modules.document_structure import _joinable
+    first = {"bbox": [50, 50, 150, 60], "role": "table_cell", "font_size": 10,
+             "table": {"id": "t", "row": 1, "column": 1}, "source": "ACC",
+             "layout_column": None, "rotation": 0, "bold": False, "color": "#000000"}
+    second = {**first, "bbox": [40, 61, 160, 71], "source": "激活车速指示灯"}
+    assert _joinable(first, second, []) is True
+    other_cell = {**second, "table": {"id": "t", "row": 2, "column": 1}}
+    assert _joinable(first, other_cell, []) is False
+
+
+def test_table_font_shrinks_uniformly_until_every_cell_fits(tmp_path):
+    from app.modules import manual_pdf
+    source = tmp_path / "table.pdf"
+    with pdf.open() as document:
+        document.new_page(width=400, height=300)
+        document.save(source)
+    with pdf.open(source) as document:
+        page = document.load_page(0)
+        cells = [
+            {"text": "Short label", "source": "短", "font_size": 9.5,
+             "table": {"id": "t", "bbox": [10, 10, 60, 40]}},
+            {"text": "A much longer translated cell text that cannot fit at 9.5pt",
+             "source": "很长的一段原文", "font_size": 9.5,
+             "table": {"id": "t", "bbox": [70, 10, 120, 40]}},
+        ]
+        fonts = manual_pdf._table_fonts(cells, page, pdf)
+    assert fonts["t"] < 9.5
+    assert fonts["t"] >= 1.0
+
+
+def test_body_continuation_line_with_tiny_x_jitter_joins():
+    from app.modules.document_structure import _joinable
+    first = {"bbox": [39.685001, 57.104, 378.552, 68.149], "role": "body",
+             "font_size": 9.4645, "table": None, "layout_column": None,
+             "rotation": 0, "bold": False, "color": "#000000"}
+    second = {**first, "bbox": [39.675533, 72.692, 200.572, 83.737],
+              "source": "保养的正确方法，充分享受驾驶乐趣。"}
+    assert _joinable(first, second, []) is True

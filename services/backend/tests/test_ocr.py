@@ -463,3 +463,31 @@ def test_complex_image_background_is_left_unchanged_with_review_issue(tmp_path):
             matrix=pdf.Matrix(2, 2), clip=pdf.Rect(bounds), alpha=False
         ).samples
         assert after == before
+
+
+def test_docmind_required_only_resolves_regions_without_native_text():
+    page = pdf.Rect(0, 0, 400, 600)
+    native = [{"bbox": [40, 40, 200, 80]}]
+    logo = [{"bbox": [10, 10, 30, 30]}]
+    big_image = [{"bbox": [40, 200, 360, 500]}]
+    assert manual_pdf._docmind_required([], [], page) is True
+    assert manual_pdf._docmind_required(native, logo, page) is False
+    assert manual_pdf._docmind_required(native, big_image, page) is True
+    native_inside = native + [{"bbox": [60, 250, 200, 270]}]
+    assert manual_pdf._docmind_required(native_inside, big_image, page) is False
+
+
+def test_text_page_with_logo_skips_docmind(tmp_path, monkeypatch):
+    source = tmp_path / "text-page.pdf"
+    with pdf.open() as document:
+        page = document.new_page(width=420, height=595)
+        page.insert_text((40, 60), "正文内容", fontname="china-s", fontsize=12)
+        pixels = pdf.Pixmap(pdf.csRGB, pdf.IRect(0, 0, 40, 30), False)
+        pixels.clear_with(200)
+        page.insert_image(pdf.Rect(360, 20, 400, 50), pixmap=pixels)
+        document.save(source)
+    calls = []
+    monkeypatch.setattr(manual_pdf, "_ocr_lines", lambda *args: calls.append("ocr") or [])
+    monkeypatch.setattr(manual_pdf, "_table_structures", lambda *args: calls.append("table") or [])
+    manual_pdf.page_blocks(source, 0)
+    assert calls == []
