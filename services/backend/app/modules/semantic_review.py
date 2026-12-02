@@ -92,18 +92,28 @@ def _chunks(blocks):
         yield start, blocks[start:start + MAX_BLOCKS_PER_CALL]
 
 
-def _verify(source, translation):
+def _review(messages, schema, heartbeat=None):
+    if heartbeat:
+        heartbeat()
+    value = review_json(messages, schema)
+    if heartbeat:
+        heartbeat()
+    return value
+
+
+def _verify(source, translation, heartbeat=None):
     """A second, strict pass: the first pass is high-recall and noisy."""
-    return review_json(
+    return _review(
         [{"role": "system", "content": VERIFY_INSTRUCTIONS},
          {"role": "user", "content": json.dumps(
              {"source": _text(source, MAX_BLOCK_CHARS),
               "translation": _text(translation, MAX_BLOCK_CHARS)}, ensure_ascii=False)}],
         VERIFY_SCHEMA,
+        heartbeat,
     )
 
 
-def semantic_issues(blocks, source_language="", target_language="", domain=""):
+def semantic_issues(blocks, source_language="", target_language="", domain="", heartbeat=None):
     """Return meaning-level findings for one machine page.
 
     ``blocks`` are the page's translation blocks (``source`` + ``text``). The
@@ -123,10 +133,11 @@ def semantic_issues(blocks, source_language="", target_language="", domain=""):
                 for position, block in enumerate(chunk)
             ],
         }
-        response = review_json(
+        response = _review(
             [{"role": "system", "content": INSTRUCTIONS},
              {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
             SCHEMA,
+            heartbeat,
         )
         for issue in response.get("issues") or []:
             index = issue["index"] - 1
@@ -135,7 +146,7 @@ def semantic_issues(blocks, source_language="", target_language="", domain=""):
             if not (offset <= index < offset + len(chunk)) or kind not in TYPE_PRIORITY or not explanation:
                 continue
             block = chunk[index - offset]
-            verdict = _verify(block.get("source", ""), block.get("text", ""))
+            verdict = _verify(block.get("source", ""), block.get("text", ""), heartbeat)
             if verdict.get("faithful"):
                 continue
             verified_reason = (verdict.get("reason") or "").strip()[:MAX_EXPLANATION_CHARS]

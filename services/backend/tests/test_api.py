@@ -103,15 +103,15 @@ def test_knowledge_upload_and_scoped_search(client, monkeypatch, caplog):
     monkeypatch.setattr("app.main.search", fake_search)
     monkeypatch.setattr("app.main.rag_storage", FakeRAGStorage())
     login(client)
-    response = client.post("/api/knowledge", files={"file": ("knowledge.txt", "translation knowledge base 123", "text/plain")})
+    response = client.post("/api/knowledge", files={"file": ("knowledge.txt", "translation knowledge base 123", "text/plain")}, data={"language": "en"})
     assert response.status_code == 201, response.text
     document_id = response.json()["id"]
     assert any(key.startswith("test-rag/") and value == b"translation knowledge base 123"
                for key, value in rag_objects.items())
     assert client.post("/api/knowledge/search", json={"query": "knowledge"}).json()[0]["title"] == "knowledge.txt"
 
-    assert client.post("/api/knowledge", files={"file": ("wrong.pdf", b"pdf", "application/pdf")}).status_code == 422
-    assert client.post("/api/knowledge", files={"file": ("large.txt", b"a" * (5 * 1024 * 1024 + 1))}).status_code == 422
+    assert client.post("/api/knowledge", files={"file": ("wrong.pdf", b"pdf", "application/pdf")}, data={"language": "en"}).status_code == 422
+    assert client.post("/api/knowledge", files={"file": ("large.txt", b"a" * (5 * 1024 * 1024 + 1))}, data={"language": "en"}).status_code == 422
 
     def fail_reindex(*_args, **_kwargs):
         raise RuntimeError("injected indexing failure")

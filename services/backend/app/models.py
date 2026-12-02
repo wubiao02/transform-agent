@@ -108,8 +108,14 @@ class Memory(Scoped, Base):
 
 class KnowledgeDocument(Scoped, Base):
     __tablename__ = "knowledge_documents"
+    __table_args__ = (
+        # One organization holds one document per content hash; legacy rows
+        # without a hash stay NULL and are intentionally allowed.
+        Index("uq_knowledge_documents_content_sha", "organization_id", "content_sha256", unique=True),
+    )
     title: Mapped[str] = mapped_column(String(200))
     object_key: Mapped[str] = mapped_column(Text)
+    content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     language: Mapped[str] = mapped_column(String(10), default="zh")
     domain: Mapped[str] = mapped_column(String(100), default="通用")
     product: Mapped[str] = mapped_column(String(128), default="")
@@ -174,6 +180,15 @@ class Audit(Scoped, Base):
 
 
 Index("job_schedule", Job.status, Job.available_at)
+Index("job_queue_schedule", Job.kind, Job.status, Job.available_at, Job.created_at, Job.id)
+Index("job_lease_schedule", Job.kind, Job.status, Job.lease_until, Job.id)
+
+
+def ensure_job_indexes(bind):
+    """Migrate queue indexes on existing tables as well as fresh databases."""
+    for index in Job.__table__.indexes:
+        if index.name in ("job_queue_schedule", "job_lease_schedule"):
+            index.create(bind=bind, checkfirst=True)
 
 
 class ManualAsset(Scoped, Base):

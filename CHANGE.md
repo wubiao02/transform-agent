@@ -908,6 +908,19 @@
 - 验证结果：冲突标记检索为空；`python3 -m py_compile services/backend/tests/test_api.py` 通过；`git diff --check` 通过；`git rev-list --left-right --count origin/main...HEAD` 为 `0	4`。后端 pytest [未验证]：运行中的容器未包含 tests 目录，宿主未安装 pytest 依赖。
 - 仍未覆盖：未运行后端/前端测试与真实服务验证；合并后容器未重建；CHANGE.md 的 v100–v119 为本次重编号，与两侧原始编号不一致。
 
+## 2026-12-02 10:09:13（北京时间）+v121
+
+- 操作概述：知识库入库按内容去重。`knowledge_documents` 新增可空列 `content_sha256` 与唯一索引 `uq_knowledge_documents_content_sha (organization_id, content_sha256)`；新增 `app/modules/knowledge_dedup.py`（SHA-256 计算、按 `(组织, 内容哈希)` 查重、语言校验、历史哈希回填）。`/api/knowledge/batch-upload`、`/api/knowledge/source-batches`、`/api/knowledge`、`/api/knowledge/{id}/reindex` 与 worker 的 `process_rag_index_batch` 在创建文档或写向量前统一查重：同内容同语言标记 `duplicate` 并跳过；同内容不同语言直接返回“已存在相同内容，请复用或修改已有文档元数据”；旧文档未就绪时复用其 document_id 重新索引，不再新建第二行。`language` 改为必填：单文件上传 422，批量上传/目录扫描按文件记 `scan_failed`。启动时幂等补列、建唯一索引并回填历史文档哈希（重复的历史行留空并记录日志）。
+- 对比上一版本补齐的短板：此前只在单次上传/扫描清单内用 `seen_hashes` 去重，同一文件换路径（`_inbox` 副本与配置目录原件）或换入口会生成两条 `knowledge_documents`，并各写一套向量；`RAG_SOURCE_HOST_DIR` 下同一份 43MB 手册已实际出现两条记录。
+- 验证结果：新增 `tests/test_knowledge_dedup.py` 7 个用例（跨批次重复、语言缺失、语言冲突、单文件重复、worker 复用未就绪文档、worker 跳过已就绪内容、历史哈希回填）；后端全套 368 passed；在真实 PostgreSQL 上用事务回滚演练 `ALTER TABLE` + `CREATE UNIQUE INDEX` 成功。容器未重建、服务未重启，真实库尚未执行迁移与回填。
+- 仍未覆盖：历史重复文档 `bc7d97f9` 未合并清理（回填时留空并记录，需人工确认）；`product/model_year/version/market/system` 暂不参与冲突判断，仅比较 `language`；未改 Web UI；重复上传落入 `_inbox` 的多余文件未删除；同内容多适用范围暂不支持（按已确认的 B 方案直接提示，不建 scopes 子表）。
+
+## 2026-12-02 14:29:58（北京时间）+v122
+
+- 操作概述：Worker 拆分第一阶段代码及测试完成，本条补齐上一轮未完成的交付记录。Compose 将翻译、评估/抽检、索引拆为三个独立消费者，共用镜像、数据库和卷，各单进程单作业；新增显式 `WORKER_KINDS` 校验、按类型领取与过期回收、PostgreSQL SKIP LOCKED、两项幂等队列索引迁移，保留原索引且不改 Job 字段。补齐有效租约校验、评估/抽检结果的事务内父行锁与最新 JSON 合并、语义请求间续租、解析期独立会话续租及脱敏结构化观测；增加 SQLite 回归和 PostgreSQL 并发集成用例，同步 README、NOTES 与待优化事项。未删除业务数据或历史输出。
+- 对比上一版本补齐的短板：此前四类作业共用单个同步消费循环，评估、索引会阻止其他类型领取；评估与抽检还存在租约失效后继续写入父任务结果的路径。隔离测试已证明三种消费进程能同时进入各自处理器，旧租约不能提交结果，合并保留已提交的人工复核与版式字段。
+- 验证结果：相关回归 108 passed；后端全套 388 passed、6 skipped、2 warnings（25.06 秒）。其中 6 个 PostgreSQL 用例在独立一次性实例另跑，6 passed（5.89 秒），覆盖跳锁、并发唯一领取、过期接管、父行锁合并、既有索引幂等迁移和三进程同时执行。Compose 的三池类型、共享镜像/卷、启动命令及 API 健康依赖已校验；`git diff --check` 通过。既有镜像只用于隔离测试，测试源码只读挂载；测试 PostgreSQL 容器已清理，未新增依赖。原始测试日志保存在 `output/checks/worker-split-phase1-20261202.*.log`。
+- 部署状态及未覆盖范围：遵照用户决定，未重建业务镜像、未切换 API/Worker、未迁移业务数据库、未触发真实翻译或索引。只读核验本机数据库仍缺 v121 的 `content_sha256`，新队列索引亦未落地；真实本机验证需先备份并确认 v121 既有迁移随 API 更新一起执行。模型吞吐、资源峰值、5 秒领取目标及部署后恢复尚未验证；评估页级恢复、暂停/取消、抽检让出、组织公平及跨进程模型准入仍属后续阶段，本条不表示整个优化模块完成。
 ## 2026-12-01 19:32:00（北京时间）+v121
 
 - 操作概述：按“DocMind 只处理原生文字层为空的区域”改造 OCR 触发范围。`manual_pdf.page_blocks()` 新增 `_docmind_required()`：无原生文字（扫描页）才整页 OCR；有原生文字时，仅当存在面积 ≥10% 且图内无原生文字的大图才调用 DocMind；logo、小图标、已覆盖文字的插图不再触发。`_table_structures()` 仅在本地未识别出表格行列且疑似多栏时补充。`render_translation()` 跳过 `disposition=preserve` 的块，避免重复 OCR 块被翻译后叠印。每页记录 `DocMind decision page/ocr_text/table_structure/images/native_blocks` 日志。

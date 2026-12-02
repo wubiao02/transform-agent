@@ -104,3 +104,13 @@
 - 911 次单段 RAG 入口审计、0 个保存单元有非空引用；模型物理请求与检索内部工作量不能据此等同。推断日志窗口内 929 条 HTTP 200、约 41 分 9 秒，均不能充作精确完整任务指标。
 - 33 个保存页有 OCR 未配置 AK/SK 提示；历史译文 1,554,182,049 字节，原文 42,601,778 字节。分别属于 OCR 有效性边界和导出体积实证，尚无阶段耗时归因。
 - 详细事实、观测完整范围及未验证项以 `output/checks/7136ad81-fd20-4826-81e2-1f1b1991a199-speed-baseline-20261201.md` 为准；证据目录 `output/checks/speed-baseline-20261201/`。
+
+## 2026-12-02 Worker 拆分第一阶段（代码与测试完成，未部署）
+- 用户已授权第一阶段代码与测试，并明确本轮不切换现有服务；`dev-standards` 在本聊天中仅由用户明确要求时使用。当前询问的是本机效果验证步骤，未执行部署、迁移或真实模型任务。
+- 三池共用后端镜像和卷，各单进程单作业：`transformer_worker=pdf_translation`、`transformer_eval_worker=manual_evaluation,semantic_sampling`、`transformer_rag_worker=rag_index_batch`。Worker 入口要求显式有效 `WORKER_KINDS`；内部 `claim()/run_once()` 无参数兼容工具和既有测试，不用于部署回退。
+- 领取与过期回收按本池过滤；PostgreSQL 短事务使用 SKIP LOCKED，SQLite 使用条件更新。新增 `job_queue_schedule`、`job_lease_schedule`，`ensure_job_indexes()` 幂等补建已有表索引；原 `job_schedule` 保留，Job 无新增字段。
+- checkpoint、终态写入核验 token、状态及租约有效期；评估/抽检完成时在同一事务内锁定并合并最新父任务结果，拒绝旧租约提交；语义分组和二次验证前后续租，长文件解析使用独立会话的续租线程（不并行处理作业）。结构化日志记录领取等待、池、尝试次数、接管、执行耗时及状态，不含正文或租约 token。
+- 验证：相关回归 108 passed；后端全套 388 passed、6 skipped、2 warnings（25.06 秒）。6 个 PostgreSQL 集成用例在一次性隔离实例另跑，6 passed（5.89 秒），涵盖跳锁、并发唯一领取、过期接管与旧租约拒写、父行锁合并、已有索引幂等迁移、三个独立进程同时进入处理器。处理器/模型使用桩，不代表真实模型吞吐。Compose 三池种类、命令、共享镜像/卷和 API 健康依赖校验通过；一次性 PostgreSQL 容器已停止并自动删除。
+- 日志保留：`output/checks/worker-split-phase1-20261202.backend.log`、`output/checks/worker-split-phase1-20261202.postgres.log`。后端命令入口遵循 README 的只读挂载容器 pytest；PostgreSQL 用例仅通过 `TRANSFORM_WORKER_TEST_POSTGRES_URL` 指向隔离测试实例，勿配置业务库。
+- 2026-12-02 本机只读数据库核验：`knowledge_documents` 无 `content_sha256`；jobs 仍只有 `job_schedule` 及原有组织、状态、幂等约束索引。真实验证前须备份数据与输出、确认 v121 去重迁移随 API 更新一并落地；API 健康后再启三个 Worker，旧全类型消费者须先退出。切换和回滚流程见 README；本轮仅给步骤，未执行切换。
+- 后续完整范围保留但尚未实施：评估页级可恢复检查点与输入版本绑定、暂停/取消、抽检让出、组织公平调度、跨进程模型准入及资源限速。已运行抽检仍占用评估池，三个池仍共享模型硬件；真实 5 秒领取目标、首个页面耗时、资源峰值与部署后恢复行为均待运行验证。

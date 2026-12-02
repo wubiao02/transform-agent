@@ -1,9 +1,13 @@
 """Durable database queue, with leased claims and page checkpoints."""
 import hashlib
+import json
 import logging
+import os
 import re
 import time
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+from threading import Event, Thread
 
 from sqlalchemy import and_, case, or_, select, update
 
@@ -24,6 +28,8 @@ from .modules.disposal import dispose_pages, enqueue_semantic_sampling
 from .modules.semantic_review import semantic_available, semantic_issues
 from .modules.retrieval import (exact_memory_candidates, glossary, search,
                                 select_exact_memory)
+from .modules.knowledge_dedup import (conflict_message, find_content_duplicate,
+                                      language_conflict, language_problem)
 from .modules.rag_indexing import index_structure_blocks
 from .modules.rag_parsing import parse_knowledge_document
 from .modules.rag_source_scan import list_supported_source_paths
@@ -34,6 +40,7 @@ MAX_RAG_EXPANSION_CHARS = 4000
 # Stop a runaway model that keeps producing unusable output instead of burning the whole document.
 MAX_CONSECUTIVE_DEFECTS = 5
 WORK_KINDS = ("pdf_translation", "manual_evaluation", "rag_index_batch", "semantic_sampling")
+LEASE_RENEW_INTERVAL = 30
 
 
 class TaskPaused(Exception):
@@ -44,33 +51,59 @@ class TaskLeaseLost(RuntimeError):
     """The worker no longer owns the task lease."""
 
 
-def claim():
+def parse_worker_kinds(value):
+    kinds = tuple(dict.fromkeys(part.strip() for part in value.split(","))) if isinstance(value, str) else tuple(value)
+    if not kinds or any(kind not in WORK_KINDS for kind in kinds):
+        raise ValueError("WORKER_KINDS 必须显式指定有效任务类型：" + ",".join(WORK_KINDS))
+    return kinds
+
+
+def worker_event(event, **fields):
+    logger.info("worker_event %s", json.dumps(
+        {"event": event, "worker_pid": os.getpid(), **fields}, ensure_ascii=False, sort_keys=True))
+
+
+def claim(kinds=None):
+    # The unfiltered default is kept for in-process tools/tests. main() always
+    # validates explicit configuration before entering the consumer loop.
+    kinds = parse_worker_kinds(WORK_KINDS if kinds is None else kinds)
     now = time.time()
     available = or_(and_(Job.status == "queued", Job.available_at <= now),
                     and_(Job.status == "running", Job.lease_until < now))
     with SessionLocal() as db:
         # A worker that disappeared while pausing must not leave the task stuck.
-        db.execute(update(Job).where(Job.kind.in_(("pdf_translation", "rag_index_batch")),
+        db.execute(update(Job).where(Job.kind.in_(tuple(kind for kind in kinds
+                                                       if kind in ("pdf_translation", "rag_index_batch"))),
                                      Job.status == "pausing", Job.lease_until < now)
                    .values(status="paused", lease_until=0, lease_token=""))
         db.commit()
         # User-facing translation/evaluation work goes first; read-only semantic
         # sampling is background and must never delay it.
         background = case((Job.kind == "semantic_sampling", 1), else_=0)
-        row = db.execute(select(Job.id, Job.kind).where(Job.kind.in_(WORK_KINDS), available)
-                         .order_by(background, Job.created_at).limit(1)).first()
+        statement = (select(Job.id, Job.kind, Job.status, Job.available_at, Job.attempt)
+                     .where(Job.kind.in_(kinds), available)
+                     .order_by(background, Job.created_at, Job.id).limit(1))
+        if db.get_bind().dialect.name == "postgresql":
+            statement = statement.with_for_update(skip_locked=True)
+        row = db.execute(statement).first()
         if not row:
             return None
         token = uid()
         changed = db.execute(update(Job).where(Job.id == row.id, available).values(
             status="running", lease_token=token, lease_until=now + LEASE_SECONDS, attempt=Job.attempt + 1))
         db.commit()
+        if changed.rowcount:
+            worker_event("job_claimed", job_id=row.id, kind=row.kind, pool=list(kinds),
+                         attempt=row.attempt + 1, reclaimed=row.status == "running",
+                         queue_wait_ms=round(max(0, now - row.available_at) * 1000)
+                         if row.status == "queued" else None)
         return (row.id, token) if changed.rowcount else None
 
 
 def acknowledge_pause(db, task_id, token, **values):
     saved = {key: value for key, value in values.items() if key != "status"}
     changed = db.execute(update(Job).where(Job.id == task_id, Job.lease_token == token, Job.status == "pausing")
+                         .where(Job.lease_until > time.time())
                          .values(**saved, status="paused", lease_until=0, lease_token=""))
     db.commit()
     return bool(changed.rowcount)
@@ -78,12 +111,93 @@ def acknowledge_pause(db, task_id, token, **values):
 
 def checkpoint(db, task_id, token, **values):
     changed = db.execute(update(Job).where(Job.id == task_id, Job.lease_token == token, Job.status == "running")
+                         .where(Job.lease_until > time.time())
                          .values(lease_until=time.time() + LEASE_SECONDS, **values))
     db.commit()
     if not changed.rowcount:
         if acknowledge_pause(db, task_id, token, **values):
             raise TaskPaused()
         raise TaskLeaseLost("任务租约已失效")
+
+
+def finish_review_job(job_id, token, task_id, result, *, evaluation=None, issues=None):
+    """Fence ownership and merge into the latest parent JSON in one transaction."""
+    with SessionLocal() as db:
+        changed = db.execute(update(Job).where(
+            Job.id == job_id, Job.lease_token == token, Job.status == "running",
+            Job.kind.in_(("manual_evaluation", "semantic_sampling")),
+            Job.lease_until > time.time()).values(
+                status="succeeded", completed=100, lease_until=0, lease_token="", result=result))
+        if not changed.rowcount:
+            db.rollback()
+            raise TaskLeaseLost("任务租约已失效")
+        job = db.get(Job, job_id)
+        if job.payload.get("task_id") != task_id:
+            raise RuntimeError("评估任务与翻译任务不匹配")
+        task = db.scalar(select(Job).where(
+            Job.id == task_id, Job.kind == "pdf_translation",
+            Job.organization_id == job.organization_id).with_for_update())
+        if not task or task.status != "succeeded":
+            raise RuntimeError("翻译任务不存在或尚未完成")
+        latest = dict(task.result or {})
+        if evaluation is not None:
+            evaluations = list(latest.get("evaluations", []))
+            if not any(item.get("id") == evaluation["id"] for item in evaluations):
+                evaluations.append(evaluation)
+            latest["evaluations"] = evaluations
+        if issues is not None:
+            merged = list(latest.get("quality_issues", []))
+            seen = {item.get("id") for item in merged}
+            added = 0
+            for issue in issues:
+                if issue["id"] not in seen:
+                    merged.append(issue)
+                    seen.add(issue["id"])
+                    added += 1
+            latest["quality_issues"] = merged
+            job.result = {**result, "added": added}
+        if evaluation is not None or issues is not None:
+            task.result = latest
+        db.commit()
+
+
+@contextmanager
+def maintain_parse_lease(task_id, token):
+    """Renew a long synchronous parse using an independent database session.
+
+    The helper thread never processes jobs. Failures propagate before parsed
+    content can be indexed; asset callbacks also check for lost ownership.
+    """
+    stop = Event()
+    failures = []
+
+    def renew():
+        with SessionLocal() as db:
+            checkpoint(db, task_id, token)
+
+    def check():
+        if failures:
+            raise failures[0]
+
+    def pulse():
+        while not stop.wait(LEASE_RENEW_INTERVAL):
+            try:
+                renew()
+            except Exception as exc:
+                failures.append(exc)
+                logger.warning("parse lease renewal stopped for %s: %s", task_id, type(exc).__name__)
+                return
+
+    renew()
+    thread = Thread(target=pulse, name="parse-lease", daemon=True)
+    thread.start()
+    try:
+        yield check
+    finally:
+        stop.set()
+        thread.join(timeout=1)
+        check()
+        renew()
 
 
 def _reference_citations(references):
@@ -564,6 +678,7 @@ def _activate_rag_source_document(db, task_id, token, document, organization_id,
                                  index_id=None):
     changed = db.execute(update(Job).where(Job.id == task_id, Job.lease_token == token,
                                            Job.status == "running")
+                         .where(Job.lease_until > time.time())
                          .values(lease_until=time.time() + LEASE_SECONDS))
     if not changed.rowcount:
         if acknowledge_pause(db, task_id, token):
@@ -628,6 +743,33 @@ def process_rag_index_batch(task_id, token):
                 item["status"], item["stage"], item["error"] = "indexing", "解析文档", ""
                 _save_rag_batch_checkpoint(db, task_id, token, files, "解析文档")
 
+                language = str(metadata.get("language", ""))
+                problem = language_problem(language)
+                if problem:
+                    item["status"], item["stage"], item["error"] = "failed", "校验语言", problem
+                    _save_rag_batch_checkpoint(db, task_id, token, files, "校验语言")
+                    continue
+                existing = find_content_duplicate(db, job.organization_id, digest,
+                                                  exclude_id=document_id)
+                if existing is not None:
+                    if language_conflict(existing, language):
+                        item["status"], item["stage"], item["error"] = (
+                            "failed", "内容去重", conflict_message(existing))
+                        _save_rag_batch_checkpoint(db, task_id, token, files, "内容去重")
+                        continue
+                    if existing.status in ("ready", "indexed"):
+                        item["status"], item["stage"], item["error"] = "duplicate", "已存在相同内容", ""
+                        item["duplicate_of"] = existing.id
+                        item["document_id"] = document_id = existing.id
+                        _save_rag_batch_checkpoint(db, task_id, token, files, "内容去重")
+                        continue
+                    # A previous attempt never became ready: reuse that document
+                    # instead of creating a second row and a second vector set.
+                    document_id = existing.id
+                    item["document_id"] = document_id
+                    item["duplicate_of"] = existing.id
+                    item["stage"] = "复用已有文档重新索引"
+
                 document = db.get(KnowledgeDocument, document_id)
                 if document and document.status in ("indexed", "ready"):
                     document.title = item["name"][:200]
@@ -651,6 +793,7 @@ def process_rag_index_batch(task_id, token):
                         organization_id=job.organization_id,
                         title=item["name"][:200],
                         object_key=relative.as_posix(),
+                        content_sha256=digest,
                         language=metadata.get("language", "")[:10],
                         domain="汽车说明书",
                         product=metadata.get("product", "")[:128],
@@ -664,6 +807,7 @@ def process_rag_index_batch(task_id, token):
                 else:
                     document.title = item["name"][:200]
                     document.object_key = relative.as_posix()
+                    document.content_sha256 = digest
                     document.language = metadata.get("language", "")[:10]
                     document.domain = "汽车说明书"
                     document.product = metadata.get("product", "")[:128]
@@ -678,13 +822,15 @@ def process_rag_index_batch(task_id, token):
                 parse_started = time.perf_counter()
 
                 def store_asset(data: bytes, filename: str) -> str:
+                    check_parse_lease()
                     key = rag_storage.object_key(job.organization_id, "assets", document_id,
                                                  Path(filename).name)
                     rag_storage.put(key, data)
                     return key
 
-                blocks = parse_knowledge_document(item["name"], content, document_key=document_id,
-                                                  asset_writer=store_asset)
+                with maintain_parse_lease(task_id, token) as check_parse_lease:
+                    blocks = parse_knowledge_document(item["name"], content, document_key=document_id,
+                                                      asset_writer=store_asset)
                 item["timing"] = {
                     "read_file_ms": round((time.perf_counter() - file_started) * 1000),
                     "parse_ms": round((time.perf_counter() - parse_started) * 1000),
@@ -775,6 +921,7 @@ def process_rag_index_batch(task_id, token):
         result = {"files": files, "counts": counts, "stage": "完成" if not error else "完成（含失败文件）"}
         changed = db.execute(update(Job).where(Job.id == task_id, Job.lease_token == token,
                                                Job.status == "running")
+                             .where(Job.lease_until > time.time())
                              .values(status=final_status, completed=completed, error=error,
                                      lease_until=0, lease_token="", result=result))
         manifest_paths = {item.get("path") for item in files}
@@ -783,7 +930,12 @@ def process_rag_index_batch(task_id, token):
                 and job.payload.get("source") == "configured_rag_directory"
                 and job.payload.get("manifest_complete") is True
                 and source_paths == manifest_paths):
-            active_paths = {item.get("path") for item in files if item.get("status") == "indexed"}
+            # Duplicate files count as present in the manifest too; otherwise the
+            # document they point at would be superseded just because its own
+            # object_key is not one of the manifest paths.
+            active_ids = {item.get("document_id") for item in files
+                          if item.get("status") in ("indexed", "duplicate")
+                          and item.get("document_id")}
             ready_documents = db.scalars(select(KnowledgeDocument).where(
                 KnowledgeDocument.organization_id == job.organization_id,
                 KnowledgeDocument.status == "ready",
@@ -792,7 +944,7 @@ def process_rag_index_batch(task_id, token):
                 object_key = old_document.object_key or ""
                 if object_key.startswith(f"{job.organization_id}/"):
                     continue
-                if object_key not in active_paths:
+                if old_document.id not in active_ids:
                     old_document.status = "superseded"
         db.commit()
         if not changed.rowcount:
@@ -814,16 +966,10 @@ def process_semantic_sampling(job_id, token):
         if task.status != "succeeded":
             raise RuntimeError("请等待翻译完成后再做语义抽检")
 
-        def finish(status, **values):
-            changed = db.execute(update(Job).where(Job.id == job_id, Job.lease_token == token,
-                                                   Job.status == "running")
-                                 .values(status=status, lease_until=0, lease_token="", **values))
-            db.commit()
-            if not changed.rowcount:
-                raise TaskLeaseLost("任务租约已失效")
-
         if not semantic_available():
-            finish("succeeded", completed=100, result={"stage": "跳过", "reason": "当前模型不支持语义复核"})
+            db.rollback()
+            finish_review_job(job_id, token, task.id,
+                              {"stage": "跳过", "reason": "当前模型不支持语义复核"})
             return
 
         issues = list((task.result or {}).get("quality_issues", []))
@@ -840,14 +986,15 @@ def process_semantic_sampling(job_id, token):
             if len(sampled) >= settings.semantic_sample_pages:
                 break
 
-        added, failed, consecutive = 0, 0, 0
+        new_issues, failed, consecutive = [], 0, 0
         for position, (page, blocks, reviewable) in enumerate(sampled):
             checkpoint(db, job_id, token, completed=round(100 * position / max(1, len(sampled))))
             try:
                 findings = semantic_issues(
                     blocks, source_language=task.payload.get("source_language", "auto"),
                     target_language=task.payload.get("language", ""),
-                    domain=task.payload.get("domain", "technical manual"))
+                    domain=task.payload.get("domain", "technical manual"),
+                    heartbeat=lambda: checkpoint(db, job_id, token))
             except ModelError:
                 failed += 1
                 consecutive += 1
@@ -864,18 +1011,17 @@ def process_semantic_sampling(job_id, token):
                 if any(item.get("id") == issue_id for item in issues):
                     continue
                 block = blocks[index]
-                issues.append({"id": issue_id, "page": page.get("page"), "segment": index,
+                new_issues.append({"id": issue_id, "page": page.get("page"), "segment": index,
                                "tier": "语义", "type": finding["type"], "severity": "待复核",
                                "title": "语义抽检：" + finding["type"],
                                "explanation": finding.get("explanation", ""),
                                "source": block.get("source", ""), "machine": block.get("text", ""),
                                "human": "", "status": "pending", "origin": "语义抽检"})
-                added += 1
-        task.result = {**(task.result or {}), "quality_issues": issues}
-        db.commit()
-        finish("succeeded", completed=100,
-               result={"stage": "语义抽检完成", "sampled_pages": len(sampled), "added": added,
-                       "failed_pages": failed})
+        task_id = task.id
+        db.rollback()
+        finish_review_job(job_id, token, task_id,
+                          {"stage": "语义抽检完成", "sampled_pages": len(sampled),
+                           "failed_pages": failed}, issues=new_issues)
 
 
 def process_evaluation(job_id, token):
@@ -896,36 +1042,22 @@ def process_evaluation(job_id, token):
             raise RuntimeError("参考文档与原文件或目标语言不匹配")
 
         def progress(stage, percent):
-            changed = db.execute(update(Job).where(Job.id == job_id, Job.lease_token == token,
-                                                   Job.status == "running")
-                                 .values(completed=max(0, min(99, percent)),
-                                         lease_until=time.time() + LEASE_SECONDS,
-                                         result={"stage": stage}))
-            db.commit()
-            if not changed.rowcount:
-                raise RuntimeError("评估任务租约已失效")
+            checkpoint(db, job_id, token, completed=max(0, min(99, percent)), result={"stage": stage})
 
         evaluation = build_evaluation(task, reference, db, progress)
-        # A review or layout request may have changed the task while the model
-        # was reviewing; refresh before appending instead of overwriting it.
-        db.refresh(task)
-        evaluations = list((task.result or {}).get("evaluations", []))
-        evaluations.append(evaluation)
-        task.result = {**(task.result or {}), "evaluations": evaluations}
-        changed = db.execute(update(Job).where(Job.id == job_id, Job.lease_token == token,
-                                               Job.status == "running")
-                             .values(status="succeeded", completed=100, lease_until=0,
-                                     result={"stage": "评估完成", "evaluation_id": evaluation["id"]}))
-        db.commit()
-        if not changed.rowcount:
-            raise RuntimeError("评估任务租约已失效")
+        task_id = task.id
+        db.rollback()
+        finish_review_job(job_id, token, task_id,
+                          {"stage": "评估完成", "evaluation_id": evaluation["id"]}, evaluation=evaluation)
 
 
-def run_once():
-    claimed = claim()
+def run_once(kinds=None):
+    kinds = parse_worker_kinds(WORK_KINDS if kinds is None else kinds)
+    claimed = claim(kinds)
     if not claimed:
         return False
     task_id, token = claimed
+    started = time.monotonic()
     kind = "pdf_translation"
     try:
         with SessionLocal() as db:
@@ -943,6 +1075,8 @@ def run_once():
             process(task_id, token)
     except TaskPaused:
         logger.info("%s task %s paused", kind, task_id)
+    except TaskLeaseLost:
+        worker_event("lease_lost", job_id=task_id, kind=kind, pool=list(kinds))
     except Exception as exc:
         with SessionLocal() as db:
             if acknowledge_pause(db, task_id, token):
@@ -966,19 +1100,31 @@ def run_once():
                 values["error"] = (f"第 {page} 页翻译失败：{exc.reason}。"
                                    f"原文：{exc.source[:70]} → 译文：{exc.machine[:70] or '（空）'}")[:300]
             db.execute(update(Job).where(Job.id == task_id, Job.lease_token == token, Job.status == "running")
+                       .where(Job.lease_until > time.time())
                        .values(**values))
             db.commit()
+    with SessionLocal() as db:
+        job = db.get(Job, task_id)
+        worker_event("job_finished", job_id=task_id, kind=kind, pool=list(kinds),
+                     status=job.status if job else "missing",
+                     duration_ms=round((time.monotonic() - started) * 1000))
     return True
 
 
-if __name__ == "__main__":
+def main():
     logging.basicConfig(level=logging.INFO)
+    kinds = parse_worker_kinds(settings.worker_kinds)
+    worker_event("worker_started", pool=list(kinds))
     while True:
         try:
-            if not run_once():
+            if not run_once(kinds):
                 time.sleep(2)
         except Exception as exc:
             # A database restart must not crash-loop the worker and abandon the
             # in-flight task; the lease lets another attempt resume it.
             logger.error("worker loop error: %s", type(exc).__name__)
             time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

@@ -22,7 +22,11 @@ from .integrations.model_gateway import ModelError, translate
 from .integrations.rag_storage import RAGStorageError, rag_storage
 from .integrations.storage import MAX_UPLOAD, paragraphs, parse_file, storage
 from .models import (Document, KnowledgeDocument, LoginSession, Memory,
-                     Job, Organization, Project, Revision, Segment, Term, User, uid)
+                     Job, Organization, Project, Revision, Segment, Term, User, ensure_job_indexes, uid)
+from .modules.knowledge_dedup import (DUPLICATE_CONFLICT, backfill_content_hashes,
+                                     conflict_message, find_content_duplicate,
+                                     language_conflict, language_problem,
+                                     normalize_language, sha256_bytes)
 from .modules.quality import check
 from .modules.rag_indexing import index_structure_blocks
 from .modules.rag_parsing import parse_knowledge_document
@@ -38,6 +42,8 @@ async def lifespan(app: FastAPI):
     if settings.database_url.startswith("sqlite:///"):
         Path(settings.database_url.removeprefix("sqlite:///")).parent.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(engine)
+    # create_all() does not migrate indexes on an existing jobs table.
+    ensure_job_indexes(engine)
     if engine.dialect.name in ("postgresql", "sqlite"):
         with engine.begin() as connection:
             for table, columns in {
@@ -52,12 +58,29 @@ async def lifespan(app: FastAPI):
                                         "document_date": "VARCHAR(16) NOT NULL DEFAULT ''",
                                         "market": "VARCHAR(128) NOT NULL DEFAULT ''",
                                         "system": "VARCHAR(128) NOT NULL DEFAULT ''",
-                                        "active_index_id": "VARCHAR(36) NOT NULL DEFAULT ''"},
+                                        "active_index_id": "VARCHAR(36) NOT NULL DEFAULT ''",
+                                        "content_sha256": "VARCHAR(64)"},
             }.items():
                 existing_columns = {column["name"] for column in sqlalchemy_inspect(connection).get_columns(table)}
                 for column, definition in columns.items():
                     if column not in existing_columns:
                         connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {definition}"))
+    # Content identity is enforced here as well because create_all() never adds
+    # indexes to tables that already exist. Keep it in its own transaction so a
+    # legacy duplicate cannot abort the column migration above.
+    try:
+        with engine.begin() as connection:
+            connection.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_knowledge_documents_content_sha "
+                "ON knowledge_documents (organization_id, content_sha256)"))
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "Failed to create the knowledge content-hash unique index; "
+            "resolve duplicate content_sha256 rows and restart")
+    with SessionLocal() as db:
+        backfilled = backfill_content_hashes(db, settings.rag_source_dir)
+    if backfilled:
+        logging.getLogger(__name__).info("Backfilled content hashes for %s knowledge documents", backfilled)
     with SessionLocal() as db:
         if not db.scalar(select(User.id).limit(1)):
             if len(settings.bootstrap_password) < 12:
@@ -480,6 +503,7 @@ def create_knowledge_source_batch(body: RagSourceBatchInput, user: User = Depend
     paths = set()
     stored_files = []
     seen_hashes = {}
+    seen_languages: dict[str, str] = {}
     for item in canonical_files:
         relative = PurePosixPath(item["path"].replace("\\", "/"))
         if relative.is_absolute() or any(part in ("", ".", "..") or part.startswith(".")
@@ -515,12 +539,35 @@ def create_knowledge_source_batch(body: RagSourceBatchInput, user: User = Depend
                 raise HTTPException(409, f"扫描后资料已变化，请重新扫描：{relative_path}")
             if not re.fullmatch(r"[0-9a-fA-F]{64}", item["sha256"]):
                 raise HTTPException(422, f"资料缺少有效 SHA-256：{relative_path}")
+            sha = item["sha256"].lower()
             size_bytes = current.st_size
-            duplicate_of = seen_hashes.get(item["sha256"].lower(), "")
-            if duplicate_of:
-                file_status = "duplicate"
+            metadata = dict(item.get("metadata") or {})
+            language = str(metadata.get("language", ""))
+            problem = language_problem(language)
+            existing = find_content_duplicate(db, user.organization_id, sha)
+            duplicate_of = ""
+            if problem:
+                file_status, error = "scan_failed", problem
+            elif existing is not None:
+                if language_conflict(existing, language):
+                    file_status, error = "failed", conflict_message(existing)
+                elif existing.status in ("ready", "indexed"):
+                    file_status, duplicate_of = "duplicate", existing.id
+                    seen_hashes.setdefault(sha, existing.id)
+                    seen_languages.setdefault(sha, language)
+                else:
+                    # Not ready yet: the worker reuses this row instead of
+                    # creating a second document for the same content.
+                    seen_hashes.setdefault(sha, existing.id)
+                    seen_languages.setdefault(sha, language)
+            elif sha in seen_hashes:
+                if normalize_language(seen_languages.get(sha, "")) != normalize_language(language):
+                    file_status, error = "failed", DUPLICATE_CONFLICT
+                else:
+                    file_status, duplicate_of = "duplicate", seen_hashes[sha]
             else:
-                seen_hashes[item["sha256"].lower()] = relative_path
+                seen_hashes[sha] = relative_path
+                seen_languages[sha] = language
         stored_files.append({
             "path": relative_path,
             "name": resolved.name if resolved is not None else Path(relative_path).name,
@@ -534,14 +581,15 @@ def create_knowledge_source_batch(body: RagSourceBatchInput, user: User = Depend
             "sha256": item["sha256"].lower(),
             "status": file_status,
             "error": error,
-            "duplicate_of": seen_hashes.get(item["sha256"].lower(), "") if file_status == "duplicate" else "",
+            "duplicate_of": duplicate_of,
             "metadata": item["metadata"],
         })
 
     counts = {
         "pending": sum(file["status"] == "pending" for file in stored_files),
         "duplicate": sum(file["status"] == "duplicate" for file in stored_files),
-        "failed": sum(file["status"] == "scan_failed" for file in stored_files),
+        "scan_failed": sum(file["status"] == "scan_failed" for file in stored_files),
+        "failed": sum(file["status"] == "failed" for file in stored_files),
     }
     manifest_complete = paths == set(list_supported_source_paths(root))
     job = Job(
@@ -549,7 +597,7 @@ def create_knowledge_source_batch(body: RagSourceBatchInput, user: User = Depend
         kind="rag_index_batch",
         status="prepared",
         total=len(stored_files),
-        completed=counts["duplicate"] + counts["failed"],
+        completed=counts["duplicate"] + counts["scan_failed"] + counts["failed"],
         payload={"request_id": body.request_id, "source": "configured_rag_directory",
                  "manifest_complete": manifest_complete},
         result={"files": stored_files, "counts": counts},
@@ -703,6 +751,17 @@ async def upload_knowledge(file: UploadFile = File(...), language: str = Form(de
     content = await file.read(MAX_UPLOAD + 1)
     if len(content) > MAX_UPLOAD:
         raise HTTPException(422, "文件不能超过 5 MB；大批量资料请使用本地批量索引入口")
+    problem = language_problem(language)
+    if problem:
+        raise HTTPException(422, problem)
+    digest = sha256_bytes(content)
+    existing = find_content_duplicate(db, user.organization_id, digest)
+    if existing is not None:
+        if language_conflict(existing, language):
+            raise HTTPException(409, conflict_message(existing))
+        if existing.status in ("ready", "indexed"):
+            raise HTTPException(409, f"已存在相同内容（{existing.title}），请直接复用已有文档")
+        raise HTTPException(409, f"已存在相同内容（{existing.title}），但尚未就绪，请在知识库中重试该文档")
     document_id = uid()
     key = rag_storage.object_key(user.organization_id, "documents", document_id,
                                  Path(file.filename or "knowledge-document").name)
@@ -725,10 +784,15 @@ async def upload_knowledge(file: UploadFile = File(...), language: str = Form(de
         raise HTTPException(503, "RAG 文档中的图片资源无法保存到 OSS") from exc
     document = KnowledgeDocument(id=document_id, organization_id=user.organization_id,
                                  title=(file.filename or "知识文档")[:200], object_key=key,
+                                 content_sha256=digest,
                                  language=language, domain=domain, product=product, model_year=model_year,
                                  version=version, market=market, system=system, status="indexing")
     db.add(document)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "已存在相同内容，请直接复用已有文档")
     try:
         index_structure_blocks(user.organization_id, document.id, document.title, blocks,
                                metadata={"language": language, "domain": domain, "product": product,
@@ -760,6 +824,7 @@ async def upload_knowledge_batch(files: list[UploadFile] = File(...), user: User
     inbox.mkdir(parents=True, exist_ok=True)
     stored = []
     seen_hashes = {}
+    seen_languages: dict[str, str] = {}
     for upload in files[:50]:
         name = Path(upload.filename or "document.pdf").name[:200]
         if Path(name).suffix.casefold() not in SUPPORTED_SUFFIXES:
@@ -789,9 +854,32 @@ async def upload_knowledge_batch(files: list[UploadFile] = File(...), user: User
         meta["version"] = meta["version"] or "未标注"
         sha = digest.hexdigest()
         relative = target.relative_to(root).as_posix()
-        duplicate_of = seen_hashes.get(sha, "")
-        if not duplicate_of:
+        language = str(meta.get("language", ""))
+        problem = language_problem(language)
+        existing = find_content_duplicate(db, user.organization_id, sha)
+        file_status, error, duplicate_of = "pending", "", ""
+        if problem:
+            file_status, error = "scan_failed", problem
+        elif existing is not None:
+            if language_conflict(existing, language):
+                file_status, error = "failed", conflict_message(existing)
+            elif existing.status in ("ready", "indexed"):
+                file_status, duplicate_of = "duplicate", existing.id
+                seen_hashes.setdefault(sha, existing.id)
+                seen_languages.setdefault(sha, language)
+            else:
+                # Not ready yet: the worker reuses this row instead of
+                # creating a second document for the same content.
+                seen_hashes.setdefault(sha, existing.id)
+                seen_languages.setdefault(sha, language)
+        elif sha in seen_hashes:
+            if normalize_language(seen_languages.get(sha, "")) != normalize_language(language):
+                file_status, error = "failed", DUPLICATE_CONFLICT
+            else:
+                file_status, duplicate_of = "duplicate", seen_hashes[sha]
+        else:
             seen_hashes[sha] = relative
+            seen_languages[sha] = language
         stored.append({
             "path": relative,
             "name": name,
@@ -802,22 +890,23 @@ async def upload_knowledge_batch(files: list[UploadFile] = File(...), user: User
             "size_bytes": size,
             "modified_ns": target.stat().st_mtime_ns,
             "sha256": sha,
-            "status": "duplicate" if duplicate_of else "pending",
-            "error": "",
+            "status": file_status,
+            "error": error,
             "duplicate_of": duplicate_of,
             "metadata": meta,
         })
     counts = {
         "pending": sum(file["status"] == "pending" for file in stored),
         "duplicate": sum(file["status"] == "duplicate" for file in stored),
-        "failed": 0,
+        "scan_failed": sum(file["status"] == "scan_failed" for file in stored),
+        "failed": sum(file["status"] == "failed" for file in stored),
     }
     job = Job(
         organization_id=user.organization_id,
         kind="rag_index_batch",
         status="queued",
         total=len(stored),
-        completed=counts["duplicate"],
+        completed=counts["duplicate"] + counts["scan_failed"] + counts["failed"],
         payload={"source": "upload", "manifest_complete": False},
         result={"files": stored, "counts": counts},
         idempotency_key=f"knowledge-upload:{batch_id}",
@@ -849,6 +938,14 @@ def reindex_knowledge(document_id: str, user: User = Depends(editor), db: Sessio
 
     try:
         content = rag_storage.get(document_info["object_key"])
+    except (RAGStorageError, OSError) as exc:
+        raise HTTPException(503, "RAG 原始文档无法读取；原始资料仍已保留") from exc
+    digest = sha256_bytes(content)
+    duplicate = find_content_duplicate(db, document_info["organization_id"], digest,
+                                       exclude_id=document_id)
+    if duplicate is not None:
+        raise HTTPException(409, conflict_message(duplicate))
+    try:
         blocks = parse_knowledge_document(document_info["title"], content, document_key=generation_id,
                                           asset_writer=store_asset)
         index_structure_blocks(document_info["organization_id"], generation_id,
@@ -872,8 +969,13 @@ def reindex_knowledge(document_id: str, user: User = Depends(editor), db: Sessio
     if document is None:
         raise HTTPException(409, "文档已移除，重建索引未切换")
     document.active_index_id = generation_id
+    document.content_sha256 = digest
     document.status = "ready"
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "已存在相同内容，请复用已有文档")
     return public(document, "id title market status")
 
 

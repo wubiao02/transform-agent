@@ -561,7 +561,10 @@ def build_evaluation(task, reference, db, progress=None):
                         page["blocks"],
                         source_language=task.payload.get("source_language", "auto"),
                         target_language=task.payload.get("language", ""),
-                        domain=task.payload.get("domain", "technical manual"))
+                        domain=task.payload.get("domain", "technical manual"),
+                        heartbeat=lambda: step(
+                            f"正在复核可疑页 {reviewed + 1}/{len(selected)}",
+                            30 + round(60 * reviewed / max(1, len(selected)))))
                 except ModelError as exc:
                     failed += 1
                     consecutive += 1

@@ -6,6 +6,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
     database_url: str = "sqlite:///./data/lingua.db"
     redis_url: str = ""
+    worker_kinds: str = ""  # Required for the worker entry point; comma-separated job kinds.
     storage_dir: str = "./data/files"
     dev_mode: bool = True
     cookie_secure: bool = False
