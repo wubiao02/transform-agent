@@ -195,15 +195,16 @@ services:
       retries: 6
       start_period: 20s
 
-  transformer_worker:
+  transformer_worker: &worker_service
     container_name: transformer_worker
     image: transformer_load:latest
     pull_policy: never
     command: ["python", "-m", "app.worker"]
     restart: unless-stopped
     init: true
-    environment:
+    environment: &worker_environment
       <<: *backend_environment
+      WORKER_KINDS: pdf_translation
       # 仅本机调试：容器到阿里云的 TLS 被本机代理按域名接管，
       # 通过宿主机 8899 的 CONNECT 代理转发阿里云 HTTPS 请求。
       HTTPS_PROXY: ${ALIYUN_HTTPS_PROXY:-}
@@ -213,6 +214,20 @@ services:
     depends_on:
       transformer_load:
         condition: service_healthy
+
+  transformer_eval_worker:
+    <<: *worker_service
+    container_name: transformer_eval_worker
+    environment:
+      <<: *worker_environment
+      WORKER_KINDS: manual_evaluation,semantic_sampling
+
+  transformer_rag_worker:
+    <<: *worker_service
+    container_name: transformer_rag_worker
+    environment:
+      <<: *worker_environment
+      WORKER_KINDS: rag_index_batch
 
   transformer_web:
     container_name: transformer_web

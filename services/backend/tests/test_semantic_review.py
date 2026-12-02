@@ -29,3 +29,39 @@ def test_semantic_review_returns_empty_when_every_block_is_faithful(monkeypatch)
         {"issues": [{"index": 1, "type": "语义差异", "explanation": "措辞"}]}
         if schema is semantic_review.SCHEMA else {"faithful": True, "reason": ""}))
     assert semantic_review.semantic_issues([{"source": "乘坐车辆", "text": "Ride in the vehicle"}]) == []
+
+
+def test_semantic_review_checks_ownership_around_every_model_request(monkeypatch):
+    calls = []
+
+    def heartbeat():
+        calls.append("heartbeat")
+
+    def review(messages, schema):
+        calls.append("model")
+        return ({"issues": [{"index": 1, "type": "语义差异", "explanation": "复核"}]}
+                if schema is semantic_review.SCHEMA else {"faithful": True, "reason": ""})
+
+    monkeypatch.setattr(semantic_review, "review_json", review)
+    semantic_review.semantic_issues([{"source": "source", "text": "translation"}], heartbeat=heartbeat)
+    assert calls == ["heartbeat", "model", "heartbeat", "heartbeat", "model", "heartbeat"]
+
+
+def test_semantic_review_stops_before_verification_when_lease_is_lost(monkeypatch):
+    import pytest
+    from app.worker import TaskLeaseLost
+
+    requests = []
+
+    def review(messages, schema):
+        requests.append(schema)
+        return {"issues": [{"index": 1, "type": "语义差异", "explanation": "复核"}]}
+
+    def heartbeat():
+        if requests:
+            raise TaskLeaseLost("lost")
+
+    monkeypatch.setattr(semantic_review, "review_json", review)
+    with pytest.raises(TaskLeaseLost):
+        semantic_review.semantic_issues([{"source": "source", "text": "translation"}], heartbeat=heartbeat)
+    assert requests == [semantic_review.SCHEMA]

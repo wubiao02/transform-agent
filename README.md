@@ -33,12 +33,31 @@ docker compose ps
 
 ## 前后端与 Worker
 
-默认启动 PostgreSQL、Redis、`transformer_load`（API）、`transformer_worker`（异步 PDF 翻译）及 `transformer_web`（Next.js 前端）。不需要额外 profile。
+默认启动 PostgreSQL、Redis、`transformer_load`（API）、三个 Worker 及 `transformer_web`（Next.js 前端）。不需要额外 profile。三个 Worker 共用后端镜像、数据库与数据卷，每个进程同一时刻执行一个作业：
+
+| 服务 | `WORKER_KINDS` | 职责 |
+| --- | --- | --- |
+| `transformer_worker` | `pdf_translation` | PDF 翻译 |
+| `transformer_eval_worker` | `manual_evaluation,semantic_sampling` | 人工对比评估与后台抽检，抽检最后领取 |
+| `transformer_rag_worker` | `rag_index_batch` | 知识库索引批次 |
+
+直接启动 `python -m app.worker` 时必须设置 `WORKER_KINDS`；空值或未知类型会拒绝启动。三个池独立领取，不需要互相等待整个作业结束；它们仍共享模型和硬件容量。已经开始的抽检仍会占用评估池，评估页级恢复、抽检让出、公平调度及跨进程模型准入属于后续阶段。
 
 ```sh
 docker compose up -d --build
-docker compose logs -f transformer_load transformer_worker transformer_web
+docker compose logs -f transformer_load transformer_worker transformer_eval_worker transformer_rag_worker transformer_web
 ```
+
+已有环境的切换需单独安排，本次代码更新不会自动切换运行服务：
+
+1. 备份数据库、输出卷与旧 Compose，记录旧镜像标识、作业状态以及本次为切换而暂停的任务；保留任务 ID。
+2. 翻译和索引通过现有接口安全暂停，当前评估等待完成；确认旧进程不再执行作业后停止旧 Worker。
+3. 构建并验证后端镜像，先更新 API 并等待健康。启动迁移会幂等补建 `job_queue_schedule`、`job_lease_schedule`，保留原索引，不改变 Job 字段。当前本机数据库尚缺 v121 去重逻辑所需的 `knowledge_documents.content_sha256`（2026-12-02 只读核验）；此次更新 API 还会执行该已有版本的补列、唯一索引和历史哈希回填，因此必须先备份，并确认这项待部署迁移一并落地。只更新新 Worker 而不补齐依赖字段，会导致索引路径不兼容。
+4. API 健康后启动三个 Worker；仅恢复为本次切换暂停的任务，保留用户原有暂停状态。
+5. 验证三个池均能领取对应任务，检查暂停/恢复、重试及下载。结构化 `worker_event` 日志提供池、任务类型、尝试次数、领取等待毫秒、租约接管、执行耗时及最终状态，不包含正文或租约 token。
+6. 回滚时先停止三个新 Worker，确认进程退出，再恢复旧镜像和旧 Compose；新增索引可保留。禁止在旧全类型消费者仍运行时直接叠加新消费者。
+
+代码验收使用隔离 SQLite 回归及独立 PostgreSQL 集成测试。后者通过 `TRANSFORM_WORKER_TEST_POSTGRES_URL` 指向一次性测试实例，每例创建并清理随机 schema；不要填写业务数据库地址。测试会覆盖跳过锁行、多消费者唯一领取、过期接管、旧租约拒写、父任务行锁合并和三进程同时执行。模型请求由测试桩替代；生产模型延迟和资源峰值仍需部署后单独验收。
 
 若首次构建下载依赖较慢，可通过可选构建参数使用镜像源；不传参数时仍使用官方源：
 

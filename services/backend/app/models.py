@@ -180,6 +180,15 @@ class Audit(Scoped, Base):
 
 
 Index("job_schedule", Job.status, Job.available_at)
+Index("job_queue_schedule", Job.kind, Job.status, Job.available_at, Job.created_at, Job.id)
+Index("job_lease_schedule", Job.kind, Job.status, Job.lease_until, Job.id)
+
+
+def ensure_job_indexes(bind):
+    """Migrate queue indexes on existing tables as well as fresh databases."""
+    for index in Job.__table__.indexes:
+        if index.name in ("job_queue_schedule", "job_lease_schedule"):
+            index.create(bind=bind, checkfirst=True)
 
 
 class ManualAsset(Scoped, Base):

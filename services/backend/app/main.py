@@ -22,7 +22,7 @@ from .integrations.model_gateway import ModelError, translate
 from .integrations.rag_storage import RAGStorageError, rag_storage
 from .integrations.storage import MAX_UPLOAD, paragraphs, parse_file, storage
 from .models import (Document, KnowledgeDocument, LoginSession, Memory,
-                     Job, Organization, Project, Revision, Segment, Term, User, uid)
+                     Job, Organization, Project, Revision, Segment, Term, User, ensure_job_indexes, uid)
 from .modules.knowledge_dedup import (DUPLICATE_CONFLICT, backfill_content_hashes,
                                      conflict_message, find_content_duplicate,
                                      language_conflict, language_problem,
@@ -42,6 +42,8 @@ async def lifespan(app: FastAPI):
     if settings.database_url.startswith("sqlite:///"):
         Path(settings.database_url.removeprefix("sqlite:///")).parent.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(engine)
+    # create_all() does not migrate indexes on an existing jobs table.
+    ensure_job_indexes(engine)
     if engine.dialect.name in ("postgresql", "sqlite"):
         with engine.begin() as connection:
             for table, columns in {
