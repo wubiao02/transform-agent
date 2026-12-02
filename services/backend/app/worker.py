@@ -24,6 +24,8 @@ from .modules.disposal import dispose_pages, enqueue_semantic_sampling
 from .modules.semantic_review import semantic_available, semantic_issues
 from .modules.retrieval import (exact_memory_candidates, glossary, search,
                                 select_exact_memory)
+from .modules.knowledge_dedup import (conflict_message, find_content_duplicate,
+                                      language_conflict, language_problem)
 from .modules.rag_indexing import index_structure_blocks
 from .modules.rag_parsing import parse_knowledge_document
 from .modules.rag_source_scan import list_supported_source_paths
@@ -628,6 +630,33 @@ def process_rag_index_batch(task_id, token):
                 item["status"], item["stage"], item["error"] = "indexing", "解析文档", ""
                 _save_rag_batch_checkpoint(db, task_id, token, files, "解析文档")
 
+                language = str(metadata.get("language", ""))
+                problem = language_problem(language)
+                if problem:
+                    item["status"], item["stage"], item["error"] = "failed", "校验语言", problem
+                    _save_rag_batch_checkpoint(db, task_id, token, files, "校验语言")
+                    continue
+                existing = find_content_duplicate(db, job.organization_id, digest,
+                                                  exclude_id=document_id)
+                if existing is not None:
+                    if language_conflict(existing, language):
+                        item["status"], item["stage"], item["error"] = (
+                            "failed", "内容去重", conflict_message(existing))
+                        _save_rag_batch_checkpoint(db, task_id, token, files, "内容去重")
+                        continue
+                    if existing.status in ("ready", "indexed"):
+                        item["status"], item["stage"], item["error"] = "duplicate", "已存在相同内容", ""
+                        item["duplicate_of"] = existing.id
+                        item["document_id"] = document_id = existing.id
+                        _save_rag_batch_checkpoint(db, task_id, token, files, "内容去重")
+                        continue
+                    # A previous attempt never became ready: reuse that document
+                    # instead of creating a second row and a second vector set.
+                    document_id = existing.id
+                    item["document_id"] = document_id
+                    item["duplicate_of"] = existing.id
+                    item["stage"] = "复用已有文档重新索引"
+
                 document = db.get(KnowledgeDocument, document_id)
                 if document and document.status in ("indexed", "ready"):
                     document.title = item["name"][:200]
@@ -651,6 +680,7 @@ def process_rag_index_batch(task_id, token):
                         organization_id=job.organization_id,
                         title=item["name"][:200],
                         object_key=relative.as_posix(),
+                        content_sha256=digest,
                         language=metadata.get("language", "")[:10],
                         domain="汽车说明书",
                         product=metadata.get("product", "")[:128],
@@ -664,6 +694,7 @@ def process_rag_index_batch(task_id, token):
                 else:
                     document.title = item["name"][:200]
                     document.object_key = relative.as_posix()
+                    document.content_sha256 = digest
                     document.language = metadata.get("language", "")[:10]
                     document.domain = "汽车说明书"
                     document.product = metadata.get("product", "")[:128]
@@ -783,7 +814,12 @@ def process_rag_index_batch(task_id, token):
                 and job.payload.get("source") == "configured_rag_directory"
                 and job.payload.get("manifest_complete") is True
                 and source_paths == manifest_paths):
-            active_paths = {item.get("path") for item in files if item.get("status") == "indexed"}
+            # Duplicate files count as present in the manifest too; otherwise the
+            # document they point at would be superseded just because its own
+            # object_key is not one of the manifest paths.
+            active_ids = {item.get("document_id") for item in files
+                          if item.get("status") in ("indexed", "duplicate")
+                          and item.get("document_id")}
             ready_documents = db.scalars(select(KnowledgeDocument).where(
                 KnowledgeDocument.organization_id == job.organization_id,
                 KnowledgeDocument.status == "ready",
@@ -792,7 +828,7 @@ def process_rag_index_batch(task_id, token):
                 object_key = old_document.object_key or ""
                 if object_key.startswith(f"{job.organization_id}/"):
                     continue
-                if object_key not in active_paths:
+                if old_document.id not in active_ids:
                     old_document.status = "superseded"
         db.commit()
         if not changed.rowcount:

@@ -907,3 +907,10 @@
 - 对比上一版本补齐的短板：本分支基于 5f60ee6，协作者直接把 9b3d0c6 推到 main 后 GitHub 显示冲突、无法直接 merge；合并后分支不再落后 origin/main，PR 可再次提交。
 - 验证结果：冲突标记检索为空；`python3 -m py_compile services/backend/tests/test_api.py` 通过；`git diff --check` 通过；`git rev-list --left-right --count origin/main...HEAD` 为 `0	4`。后端 pytest [未验证]：运行中的容器未包含 tests 目录，宿主未安装 pytest 依赖。
 - 仍未覆盖：未运行后端/前端测试与真实服务验证；合并后容器未重建；CHANGE.md 的 v100–v119 为本次重编号，与两侧原始编号不一致。
+
+## 2026-12-02 10:09:13（北京时间）+v121
+
+- 操作概述：知识库入库按内容去重。`knowledge_documents` 新增可空列 `content_sha256` 与唯一索引 `uq_knowledge_documents_content_sha (organization_id, content_sha256)`；新增 `app/modules/knowledge_dedup.py`（SHA-256 计算、按 `(组织, 内容哈希)` 查重、语言校验、历史哈希回填）。`/api/knowledge/batch-upload`、`/api/knowledge/source-batches`、`/api/knowledge`、`/api/knowledge/{id}/reindex` 与 worker 的 `process_rag_index_batch` 在创建文档或写向量前统一查重：同内容同语言标记 `duplicate` 并跳过；同内容不同语言直接返回“已存在相同内容，请复用或修改已有文档元数据”；旧文档未就绪时复用其 document_id 重新索引，不再新建第二行。`language` 改为必填：单文件上传 422，批量上传/目录扫描按文件记 `scan_failed`。启动时幂等补列、建唯一索引并回填历史文档哈希（重复的历史行留空并记录日志）。
+- 对比上一版本补齐的短板：此前只在单次上传/扫描清单内用 `seen_hashes` 去重，同一文件换路径（`_inbox` 副本与配置目录原件）或换入口会生成两条 `knowledge_documents`，并各写一套向量；`RAG_SOURCE_HOST_DIR` 下同一份 43MB 手册已实际出现两条记录。
+- 验证结果：新增 `tests/test_knowledge_dedup.py` 7 个用例（跨批次重复、语言缺失、语言冲突、单文件重复、worker 复用未就绪文档、worker 跳过已就绪内容、历史哈希回填）；后端全套 368 passed；在真实 PostgreSQL 上用事务回滚演练 `ALTER TABLE` + `CREATE UNIQUE INDEX` 成功。容器未重建、服务未重启，真实库尚未执行迁移与回填。
+- 仍未覆盖：历史重复文档 `bc7d97f9` 未合并清理（回填时留空并记录，需人工确认）；`product/model_year/version/market/system` 暂不参与冲突判断，仅比较 `language`；未改 Web UI；重复上传落入 `_inbox` 的多余文件未删除；同内容多适用范围暂不支持（按已确认的 B 方案直接提示，不建 scopes 子表）。
